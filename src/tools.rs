@@ -100,6 +100,8 @@ impl Ui {
     unsafe fn tool(&mut self, id: usize) -> Result<(), String> {
         match id {
             60 => {
+                self.feature_page = 0;
+                self.process_monitor.pause();
                 self.tools = !self.tools;
                 ShowWindow(self.edit, if self.tools { SW_SHOW } else { SW_HIDE });
                 if self.tools {

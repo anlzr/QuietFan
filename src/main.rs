@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
+mod automation;
+mod diagnostics;
 mod fan;
+mod features;
+mod smart;
 mod system;
 include!("tools.rs");
 mod power;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 mod sensor;
+mod settings;
 use power::*;
 use std::{
     collections::VecDeque,
@@ -54,6 +59,30 @@ struct Ui {
     target: u16,
     drag: bool,
     fan_msg: String,
+    feature_page: u8,
+    smart: smart::SmartQuiet,
+    smart_cfg: smart::Config,
+    advice: Option<u16>,
+    sample_started: Option<std::time::Instant>,
+    sample_at: Option<std::time::Instant>,
+    history: diagnostics::History,
+    process_monitor: diagnostics::ProcessMonitor,
+    chart_minutes: u64,
+    profiles: automation::AutoProfiles,
+    auto_cfg: automation::AutoConfig,
+    auto_enabled: bool,
+    guard_opt_in: bool,
+    power_guard: automation::PowerGuard,
+    guard_state: automation::GuardState,
+    auto_before: Option<[[u32; 8]; 2]>,
+    auto_applied: Option<usize>,
+    auto_reason: String,
+    fan_stopping: bool,
+    stop_started: Option<std::time::Instant>,
+    exit_wait: bool,
+    fan_fault: bool,
+    recovery: Option<std::thread::JoinHandle<bool>>,
+    recovery_started: Option<std::time::Instant>,
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Canvas {
@@ -217,36 +246,40 @@ impl Ui {
         c.text(66, 10, 160, 40, "QuietFan", 24, INK, true, false);
         let mut status = zeroed();
         GetSystemPowerStatus(&mut status);
-        let source = if status.ACLineStatus == 1 {
-            "От сети"
+        let source = match status.ACLineStatus {
+            1 => "Сеть",
+            0 => "АКБ",
+            _ => "Питание ?",
+        };
+        let charge = if status.BatteryLifePercent <= 100 {
+            format!("{}%", status.BatteryLifePercent)
         } else {
-            "Батарея"
+            "—".into()
         };
         c.text(
-            190,
+            185,
             12,
-            230,
+            118,
             38,
-            &format!("MateBook D  •  {}  {}%", source, status.BatteryLifePercent),
-            14,
+            &format!("{} · {}", source, charge),
+            13,
             SUB,
             false,
             true,
         );
         self.btn(
             &c,
-            431,
+            310,
             15,
-            167,
+            58,
             35,
-            if self.tools {
-                "← Вентилятор и CPU"
-            } else {
-                "Система и ОЗУ  →"
-            },
-            60,
-            self.tools,
+            "CPU",
+            79,
+            !self.tools && self.feature_page == 0,
         );
+        self.btn(&c, 374, 15, 73, 35, "Система", 60, self.tools);
+        self.btn(&c, 453, 15, 73, 35, "Умный", 80, self.feature_page == 1);
+        self.btn(&c, 532, 15, 66, 35, "График", 81, self.feature_page == 2);
         c.panel(22, 61, 576, 102, 14, PAPER);
         let (rpm, temp) = self.data;
         for (x, label, value) in [
@@ -324,9 +357,33 @@ impl Ui {
         c.panel(46, 219, (knob - 46).max(1), 7, 3, VIOLET);
         c.panel(knob - 9, 213, 19, 19, 10, VIOLET);
         c.panel(knob - 4, 218, 9, 9, 4, PAPER);
-        self.btn(&c, 367, 207, 110, 32, "Вручную", 40, self.guard.is_some());
-        self.btn(&c, 484, 207, 96, 32, "Авто", 41, self.guard.is_none());
-        if self.tools {
+        self.btn(
+            &c,
+            367,
+            207,
+            110,
+            32,
+            if self.fan_stopping {
+                "Остановка"
+            } else {
+                "Вручную"
+            },
+            40,
+            self.guard.is_some(),
+        );
+        self.btn(
+            &c,
+            484,
+            207,
+            96,
+            32,
+            "Авто",
+            41,
+            self.guard.is_none() && !self.fan_fault,
+        );
+        if self.feature_page > 0 {
+            self.features_page(&c)
+        } else if self.tools {
             self.tools_page(&c)
         } else {
             c.text(24, 258, 135, 32, "Схема Windows", 15, INK, true, false);
@@ -408,7 +465,7 @@ impl Ui {
             false,
             false,
         );
-        if !self.tools {
+        if !self.tools && self.feature_page == 0 {
             self.btn(&c, 22, 723, 139, 36, "В трей", 8, false);
             self.btn(&c, 169, 723, 203, 36, "Вернуть схему", 9, false);
             self.btn(&c, 380, 723, 218, 36, "Применить", 10, true);
@@ -435,7 +492,13 @@ impl Ui {
         } else {
             "QuietFan   •   датчики недоступны".into()
         };
-        let t = wide(&tip);
+        let profile = if self.auto_applied.is_some() {
+            format!(" • {}", self.auto_reason)
+        } else {
+            String::new()
+        };
+        let mut t = wide(&format!("{}{}", tip, profile));
+        t.truncate(n.szTip.len() - 1);
         n.szTip[..t.len()].copy_from_slice(&t);
         Shell_NotifyIconW(action, &n);
     }
@@ -472,49 +535,146 @@ impl Ui {
         Ok(())
     }
     unsafe fn stop_fan(&mut self, reason: &str) {
-        KillTimer(self.h, 2);
-        if let Some(mut ch) = self.guard.take() {
-            let _ = fan::send(&mut ch, 0);
-            drop(ch.stdin.take());
-            let mut code = None;
-            for _ in 0..50 {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    code = status.code();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let ok = matches!(code, Some(0..=8)) || fan::auto();
-            self.fan_msg = if ok {
-                format!("Авто  ·  {}", reason)
-            } else {
-                "Ошибка возврата! Перезагрузите ноутбук".into()
-            };
-            if !ok {
-                MessageBoxW(
-                    self.h,
-                    wide("Не подтверждён возврат охлаждения в Авто. Перезагрузите ноутбук.")
-                        .as_ptr(),
-                    wide("QuietFan").as_ptr(),
-                    MB_ICONERROR,
-                );
+        if let Some(ch) = self.guard.as_mut() {
+            if !self.fan_stopping {
+                let _ = fan::send(ch, 0);
+                drop(ch.stdin.take());
+                self.fan_stopping = true;
+                self.stop_started = Some(std::time::Instant::now());
+                self.fan_msg = format!("Возврат в Авто · {}", reason);
             }
         }
     }
+    unsafe fn poll_guard(&mut self) {
+        let status = match self.guard.as_mut() {
+            Some(ch) => ch.try_wait(),
+            None => {
+                KillTimer(self.h, 2);
+                return;
+            }
+        };
+        match status {
+            Ok(Some(status)) => {
+                self.guard.take();
+                KillTimer(self.h, 2);
+                self.fan_stopping = false;
+                self.stop_started = None;
+                let code = status.code();
+                let reason = fan::stop_reason(code);
+                use fan::ExitOutcome::*;
+                self.fan_msg = match fan::exit_outcome(code) {
+                    NativeAck => {
+                        self.fan_fault = false;
+                        format!("Авто: команда принята · {}", reason)
+                    }
+                    NoManualWrite => {
+                        format!("Без ручной записи · {}", reason)
+                    }
+                    OwnershipUnavailable => {
+                        self.fan_fault = true;
+                        format!("Нет доступа · {}", reason)
+                    }
+                    _ => {
+                        self.fan_fault = true;
+                        format!("Авто не подтверждено · {}", reason)
+                    }
+                };
+                if self.fan_fault {
+                    self.notify("Проверьте охлаждение", "Возврат в Авто не подтверждён. Прекратите нагрузку и при необходимости перезагрузите ноутбук.");
+                }
+                if self.exit_wait {
+                    self.exit_wait = false;
+                    if let Err(e) = self.action(12) {
+                        self.note = e;
+                    }
+                }
+            }
+            Ok(None) => {
+                if self.fan_stopping {
+                    if self
+                        .stop_started
+                        .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+                    {
+                        self.stop_started = None;
+                        self.fan_fault = true;
+                        self.fan_msg = "Контроллер не завершился. Авто не подтверждено".into();
+                        self.notify("QuietFan: контроллер не отвечает", "Не убивайте контроллер принудительно. Прекратите нагрузку и перезагрузите ноутбук.");
+                    }
+                } else if IsWindowVisible(self.h) == 0 || !self.fresh_sample() {
+                    self.stop_fan("нет свежих данных или окно скрыто");
+                } else if !self.drag {
+                    if let Some(ch) = self.guard.as_mut() {
+                        if !fan::send(ch, self.target) {
+                            self.stop_fan("потеря связи");
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.fan_fault = true;
+                self.stop_fan("ошибка контроля процесса");
+                if self
+                    .stop_started
+                    .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+                {
+                    self.stop_started = None;
+                    self.notify(
+                        "QuietFan: нет статуса контроллера",
+                        "Не подтверждён возврат. Прекратите нагрузку и перезагрузите ноутбук.",
+                    );
+                }
+            }
+        }
+        InvalidateRect(self.h, null(), 0);
+    }
     unsafe fn action(&mut self, i: usize) -> Result<(), String> {
-        if matches!(i, 9 | 10 | 12 | 50..=52) && self.guard.is_some() {
-            self.stop_fan("при смене схемы или выходе")
+        if matches!(i, 1..=5 | 9 | 10 | 12 | 20..=35 | 50..=52 | 61) {
+            self.suspend_automation()?;
+        }
+        if matches!(i, 8 | 9 | 10 | 12 | 50..=52) && self.guard.is_some() {
+            self.stop_fan("при смене схемы, скрытии или выходе");
+            if i == 12 {
+                self.exit_wait = true;
+                self.note = "Выход после ответа контроллера".into();
+                return Ok(());
+            }
+            if i != 8 {
+                return Err("Дождитесь возврата вентилятора в Авто и повторите действие".into());
+            }
+        }
+        if i == 12 && self.recovery.is_some() {
+            self.exit_wait = true;
+            self.note = "Выход после ответа Huawei".into();
+            return Ok(());
         }
         if self.pending.is_some() && matches!(i, 1 | 9 | 10 | 12 | 50..=52) {
             return Err("Дождитесь сохранения схемы".into());
         }
         match i {
-            60..=68 => self.tool(i)?,
+            79..=89 => self.feature_action(i)?,
+            60 => {
+                if self.feature_page != 0 {
+                    self.feature_page = 0;
+                    self.tools = false;
+                }
+                self.tool(i)?
+            }
+            61..=68 => self.tool(i)?,
             40 => {
                 if self.guard.is_none() {
-                    if self.data.1 < 15 || self.data.1 >= 85 || self.data.0 < 0 {
-                        return Err("Проверьте температуру и доступность датчиков".into());
+                    if !self.fresh_sample()
+                        || self.data.1 < 15
+                        || self.data.1 >= 80
+                        || self.data.0 < 0
+                        || self.fan_fault
+                        || self.recovery.is_some()
+                        || !sensor::compatible()
+                        || self.preview()
+                    {
+                        return Err("Ручной режим недоступен: проверьте модель, температуру, свежесть датчиков и статус защиты".into());
                     }
+                    if MessageBoxW(self.h, wide("Ручное охлаждение экспериментальное. Не оставляйте ноутбук без присмотра; выход, скрытие окна или сбой связи запрашивают штатный режим. Другие программы управления вентиляторами должны быть закрыты. Продолжить?").as_ptr(), wide("QuietFan").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES { return Ok(()); }
+                    self.suspend_automation()?;
                     if SetTimer(self.h, 2, 1000, None) == 0 {
                         return Err("Ошибка таймера".into());
                     }
@@ -525,16 +685,28 @@ impl Ui {
                             return Err(e);
                         }
                     }
-                    self.fan_msg = "Вручную  ·  до 30 мин  ·  защита 80–85 °C".into();
+                    self.fan_msg = "Ручной режим запрошен · до 30 мин".into();
                 }
             }
             41 => {
                 if self.guard.is_some() {
                     self.stop_fan("управляет Huawei")
-                } else if fan::auto() {
-                    self.fan_msg = "Авто  ·  управляет Huawei".into()
-                } else {
-                    self.fan_msg = "Нет подтверждения от Huawei".into()
+                } else if self.preview() || !sensor::compatible() {
+                    self.fan_msg = "Мониторинг · ручной режим недоступен".into();
+                } else if self.recovery.is_none() {
+                    if SetTimer(self.h, 5, 400, None) == 0 {
+                        return Err("Не удалось запустить контроль команды Авто".into());
+                    }
+                    self.recovery_started = Some(std::time::Instant::now());
+                    self.recovery = Some(std::thread::spawn(|| unsafe {
+                        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                            return false;
+                        }
+                        let ok = fan::auto();
+                        CoUninitialize();
+                        ok
+                    }));
+                    self.fan_msg = "Авто · ожидается ответ Huawei".into();
                 }
             }
             50..=52 => {
@@ -658,7 +830,7 @@ impl Ui {
             6 | 7 => self.tab = i - 6,
             8 => {
                 ShowWindow(self.h, SW_HIDE);
-                self.hist.clear();
+                self.process_monitor.pause();
                 self.tick = 0;
             }
             9 => {
@@ -715,6 +887,12 @@ impl Ui {
     unsafe fn refresh(&mut self) {
         if let Ok(id) = active() {
             if id != self.plan.own.unwrap_or(self.plan.base) {
+                self.auto_enabled = false;
+                self.guard_opt_in = false;
+                self.auto_before = None;
+                self.auto_applied = None;
+                self.profiles.reset();
+                self.auto_reason = "Схема изменена вне QuietFan".into();
                 let _ = self.plan.reset();
                 let _ = self.reload();
             }
@@ -722,6 +900,7 @@ impl Ui {
         if BUSY.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.sample_started = Some(std::time::Instant::now());
         let h = self.h as usize;
         std::thread::spawn(move || unsafe {
             let mut value = (-1, -1);
@@ -773,8 +952,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     let mut action = 0;
     match msg {
         WM_PAINT => a.paint(),
-        WM_POWERBROADCAST if w == 4 || w == 18 => {
+        WM_POWERBROADCAST if matches!(w, 4 | 7 | 18) => {
             a.stop_fan("после сна");
+            a.smart.reset();
+            a.advice = None;
+            a.sample_at = None;
+            a.profiles.reset();
+            a.power_guard.reset();
+            a.process_monitor.pause();
+            if let Err(e) = a.suspend_automation() {
+                a.note = format!("Не удалось вернуть профиль: {}", e);
+            }
         }
         WM_CAPTURECHANGED => a.drag = false,
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if msg != WM_LBUTTONUP || a.drag => {
@@ -792,7 +980,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     a.drag = false;
                     ReleaseCapture();
                     if let Some(ch) = a.guard.as_mut() {
-                        let _ = fan::send(ch, a.target);
+                        if !a.fan_stopping {
+                            let _ = fan::send(ch, a.target);
+                        }
                     } else {
                         a.fan_msg = "Авто  ·  для запуска нажмите «Вручную»".into()
                     }
@@ -800,26 +990,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 InvalidateRect(h, null(), 0);
             }
         }
-        WM_TIMER if w == 2 => {
-            if let Some(ch) = a.guard.as_mut() {
-                let status = ch.try_wait();
-                if matches!(status, Ok(None)) {
-                    if !a.drag {
-                        let _ = fan::send(ch, a.target);
-                    }
-                } else {
-                    let code = status.ok().flatten().and_then(|s| s.code());
-                    a.stop_fan(match code {
-                        Some(4) => "прошло 30 минут",
-                        Some(6) => "температурная защита",
-                        Some(7) => "отклонение оборотов",
-                        Some(5) => "датчик недоступен",
-                        _ => "защита или отказ контроллера",
-                    });
-                    InvalidateRect(h, null(), 0);
-                }
-            }
-        }
+        WM_TIMER if w == 2 => a.poll_guard(),
         WM_TIMER if w == 3 => {
             if a.pending.as_ref().is_some_and(|job| job.is_finished()) {
                 KillTimer(h, 3);
@@ -833,6 +1004,40 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     SetWindowTextW(a.edit, wide("").as_ptr());
                 }
                 a.note = result.unwrap_or_else(|e| e);
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_TIMER if w == 5 => {
+            if a.recovery.as_ref().is_some_and(|job| job.is_finished()) {
+                KillTimer(h, 5);
+                let ok = a.recovery.take().unwrap().join().unwrap_or(false);
+                a.recovery_started = None;
+                a.fan_fault = !ok;
+                a.fan_msg = if ok {
+                    "Авто · команда принята Huawei"
+                } else {
+                    "Авто не подтверждено"
+                }
+                .into();
+                if !ok {
+                    a.notify("QuietFan", "Команда Авто не подтверждена. Прекратите нагрузку и перезагрузите ноутбук.");
+                }
+                if a.exit_wait {
+                    a.exit_wait = false;
+                    action = 12;
+                }
+                InvalidateRect(h, null(), 0);
+            } else if a
+                .recovery_started
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+            {
+                a.recovery_started = None;
+                a.fan_fault = true;
+                a.fan_msg = "Huawei не отвечает · Авто не подтверждено".into();
+                a.notify(
+                    "QuietFan",
+                    "Нет ответа от Huawei. Прекратите нагрузку и перезагрузите ноутбук.",
+                );
                 InvalidateRect(h, null(), 0);
             }
         }
@@ -855,6 +1060,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
             a.prev = cur;
             a.tick = a.tick.wrapping_add(1);
+            a.feature_tick();
             if a.guard.is_some() || IsWindowVisible(h) != 0 || a.tick % 5 == 0 {
                 a.refresh()
             }
@@ -895,6 +1101,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         n if n == WM_APP + 2 => {
             a.data = (w as i32, l as i32);
             a.peak = a.peak.max(a.data.1);
+            a.sample_at = a.sample_started.take();
+            if a.sample_at
+                .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(8))
+            {
+                a.data = (-1, -1);
+            }
+            a.history.push(a.data.0, a.data.1);
+            a.update_advice();
             if std::env::args().any(|a| a == "--check") && a.tick < 2 {
                 let _ = std::fs::write("data.txt", format!("{:?}", a.data));
             }
@@ -1086,9 +1300,40 @@ unsafe fn run() -> Result<(), String> {
         guard: None,
         target: 3500,
         drag: false,
-        fan_msg: "Авто  ·  управляет Huawei".into(),
+        fan_msg: "Авто · штатное управление".into(),
+        feature_page: 0,
+        smart: Default::default(),
+        smart_cfg: smart::Config {
+            max_sample_age: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        advice: None,
+        sample_started: None,
+        sample_at: None,
+        history: Default::default(),
+        process_monitor: Default::default(),
+        chart_minutes: 5,
+        profiles: Default::default(),
+        auto_cfg: features::default_auto_config(),
+        auto_enabled: false,
+        guard_opt_in: false,
+        power_guard: Default::default(),
+        guard_state: automation::GuardState::Unknown,
+        auto_before: None,
+        auto_applied: None,
+        auto_reason: "Выключено".into(),
+        fan_stopping: false,
+        stop_started: None,
+        exit_wait: false,
+        fan_fault: false,
+        recovery: None,
+        recovery_started: None,
     });
     ui.reload()?;
+    if let Some((a, s)) = settings::load(&ui.auto_cfg) {
+        ui.auto_cfg = a;
+        ui.smart_cfg = s;
+    }
     if std::env::args().any(|a| a == "--tools") {
         ui.tool(60)?;
     }
