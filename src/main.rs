@@ -1,10 +1,15 @@
 #![windows_subsystem = "windows"]
+mod automation;
+mod diagnostics;
 mod fan;
+mod features;
+mod smart;
 mod system;
 include!("tools.rs");
 mod power;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 mod sensor;
+mod settings;
 use power::*;
 use std::{
     collections::VecDeque,
@@ -28,9 +33,97 @@ const INK: u32 = 0x34281f;
 const SUB: u32 = 0x786a62;
 const VIOLET: u32 = 0xc24156;
 const PALE: u32 = 0xfdedee;
+const DESIGN_W: i32 = 620;
+const DESIGN_H: i32 = 772;
+const WINDOW_STYLE: u32 =
+    WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+
+/// Responsive coordinates fill the whole client; x/y scale independently.
+/// Typography, strokes and circular/square assets use the smaller scale so
+/// dragging only the horizontal edge expands layout space, never glyphs.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    sx: f64,
+    sy: f64,
+}
+impl Layout {
+    fn fit(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        Some(Self {
+            sx: f64::from(width) / f64::from(DESIGN_W),
+            sy: f64::from(height) / f64::from(DESIGN_H),
+        })
+    }
+    /// A uniform physical length used for text, icons, radius and strokes.
+    fn px(self, n: i32) -> i32 {
+        (f64::from(n) * self.sx.min(self.sy)).round() as i32
+    }
+    fn x(self, n: i32) -> i32 {
+        (f64::from(n) * self.sx).round() as i32
+    }
+    fn y(self, n: i32) -> i32 {
+        (f64::from(n) * self.sy).round() as i32
+    }
+    fn logical(self, x: i32, y: i32) -> (f64, f64) {
+        (f64::from(x) / self.sx, f64::from(y) / self.sy)
+    }
+    /// Physical bounds for an undistorted square centered on a layout point.
+    fn square(self, cx: i32, cy: i32, side: i32) -> (i32, i32, i32) {
+        let side = self.px(side).max(1);
+        (self.x(cx) - side / 2, self.y(cy) - side / 2, side)
+    }
+}
+/// A preferred DPI-scaled size capped by the available work area's client space.
+fn fit_client(width: i32, height: i32, desired_scale: f64) -> (i32, i32) {
+    let scale = desired_scale
+        .min(f64::from(width.max(1)) / f64::from(DESIGN_W))
+        .min(f64::from(height.max(1)) / f64::from(DESIGN_H));
+    (
+        (f64::from(DESIGN_W) * scale).floor().max(1.0) as i32,
+        (f64::from(DESIGN_H) * scale).floor().max(1.0) as i32,
+    )
+}
+unsafe fn work_area(h: HWND) -> RECT {
+    let monitor = if h.is_null() {
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    } else {
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+    };
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+unsafe fn frame_size() -> (i32, i32) {
+    let mut frame: RECT = zeroed();
+    AdjustWindowRect(&mut frame, WINDOW_STYLE, 0);
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+unsafe fn window_size(h: HWND, desired_scale: f64) -> (i32, i32) {
+    let area = work_area(h);
+    let (frame_w, frame_h) = frame_size();
+    let (width, height) = fit_client(
+        area.right - area.left - frame_w,
+        area.bottom - area.top - frame_h,
+        desired_scale,
+    );
+    (width + frame_w, height + frame_h)
+}
 struct Ui {
     tools: bool,
     edit: HWND,
+    edit_font: HFONT,
+    edit_font_px: i32,
     awake: bool,
     load: u64,
     peak: i32,
@@ -40,7 +133,7 @@ struct Ui {
     pending: Option<std::thread::JoinHandle<Result<String, String>>>,
     h: HWND,
     icon: HICON,
-    scale: f32,
+    layout: Layout,
     plan: Plan,
     v: [V; 2],
     tab: usize,
@@ -54,37 +147,96 @@ struct Ui {
     target: u16,
     drag: bool,
     fan_msg: String,
+    feature_page: u8,
+    smart: smart::SmartQuiet,
+    smart_cfg: smart::Config,
+    advice: Option<u16>,
+    sample_started: Option<std::time::Instant>,
+    sample_at: Option<std::time::Instant>,
+    history: diagnostics::History,
+    process_monitor: diagnostics::ProcessMonitor,
+    chart_minutes: u64,
+    profiles: automation::AutoProfiles,
+    auto_cfg: automation::AutoConfig,
+    auto_enabled: bool,
+    guard_opt_in: bool,
+    power_guard: automation::PowerGuard,
+    guard_state: automation::GuardState,
+    auto_before: Option<[[u32; 8]; 2]>,
+    auto_applied: Option<usize>,
+    auto_reason: String,
+    fan_stopping: bool,
+    stop_started: Option<std::time::Instant>,
+    exit_wait: bool,
+    fan_fault: bool,
+    recovery: Option<std::thread::JoinHandle<bool>>,
+    recovery_started: Option<std::time::Instant>,
 }
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Canvas {
     dc: HDC,
-    s: f32,
+    layout: Layout,
 }
 impl Canvas {
+    /// A physical length, not a position (used for pen, radius and font sizes).
     fn px(&self, n: i32) -> i32 {
-        (n as f32 * self.s).round() as i32
+        self.layout.px(n)
+    }
+    fn x(&self, n: i32) -> i32 {
+        self.layout.x(n)
+    }
+    fn y(&self, n: i32) -> i32 {
+        self.layout.y(n)
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + w),
-            bottom: self.px(y + h),
+            left: self.x(x),
+            top: self.y(y),
+            right: self.x(x + w),
+            bottom: self.y(y + h),
         }
     }
-    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+    unsafe fn rounded_physical(&self, rect: RECT, radius: i32, col: u32) {
         let b = CreateSolidBrush(col);
         let old = SelectObject(self.dc, b);
         let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
         RoundRect(
             self.dc,
-            self.px(x),
-            self.px(y),
-            self.px(x + w),
-            self.px(y + h),
-            self.px(r * 2),
-            self.px(r * 2),
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
         );
+        SelectObject(self.dc, pen);
+        SelectObject(self.dc, old);
+        DeleteObject(b);
+    }
+    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+        self.rounded_physical(self.rect(x, y, w, h), self.px(r * 2), col);
+    }
+    /// Keep the slider track centered and its thickness uniform as the layout stretches.
+    unsafe fn horizontal_bar(&self, x: i32, w: i32, cy: i32, thickness: i32, col: u32) {
+        let h = self.px(thickness).max(1);
+        let y = self.y(cy) - h / 2;
+        self.rounded_physical(
+            RECT {
+                left: self.x(x),
+                top: y,
+                right: self.x(x + w),
+                bottom: y + h,
+            },
+            h,
+            col,
+        );
+    }
+    unsafe fn circle(&self, cx: i32, cy: i32, side: i32, col: u32) {
+        let (x, y, side) = self.layout.square(cx, cy, side);
+        let b = CreateSolidBrush(col);
+        let old = SelectObject(self.dc, b);
+        let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+        Ellipse(self.dc, x, y, x + side, y + side);
         SelectObject(self.dc, pen);
         SelectObject(self.dc, old);
         DeleteObject(b);
@@ -102,7 +254,7 @@ impl Canvas {
         center: bool,
     ) {
         let font = CreateFontW(
-            -self.px(size),
+            -self.px(size).max(1),
             0,
             0,
             0,
@@ -166,7 +318,76 @@ fn pretty(i: usize, v: u32) -> String {
         _ => format!("{} %", v),
     }
 }
+impl Drop for Ui {
+    fn drop(&mut self) {
+        // If initialization fails, the child can still exist; unselect our font
+        // before deleting it. During normal shutdown the child is destroyed first.
+        unsafe {
+            if !self.edit_font.is_null() {
+                if IsWindow(self.edit) != 0 {
+                    SendMessageW(
+                        self.edit,
+                        WM_SETFONT,
+                        GetStockObject(DEFAULT_GUI_FONT) as usize,
+                        0,
+                    );
+                }
+                DeleteObject(self.edit_font);
+            }
+        }
+    }
+}
 impl Ui {
+    unsafe fn relayout(&mut self) {
+        let mut r: RECT = zeroed();
+        if GetClientRect(self.h, &mut r) == 0 {
+            return;
+        }
+        let Some(layout) = Layout::fit(r.right - r.left, r.bottom - r.top) else {
+            return;
+        };
+        self.layout = layout;
+        // The layout is updated before the next paint; discard old hit regions.
+        self.buttons.clear();
+        let x = layout.x(38);
+        let y = layout.y(435);
+        MoveWindow(
+            self.edit,
+            x,
+            y,
+            (layout.x(383) - x).max(1),
+            (layout.y(469) - y).max(1),
+            1,
+        );
+        let height = layout.px(16).max(1);
+        if self.edit_font_px != height || self.edit_font.is_null() {
+            let font = CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            if !font.is_null() {
+                SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
+                if !self.edit_font.is_null() {
+                    DeleteObject(self.edit_font);
+                }
+                self.edit_font = font;
+                self.edit_font_px = height;
+            }
+        }
+        InvalidateRect(self.h, null(), 0);
+    }
     unsafe fn btn(
         &mut self,
         c: &Canvas,
@@ -195,21 +416,47 @@ impl Ui {
     unsafe fn paint(&mut self) {
         let mut ps = zeroed();
         let dest = BeginPaint(self.h, &mut ps);
-        let dc = CreateCompatibleDC(dest);
-        let mut r = zeroed();
+        let mut r: RECT = zeroed();
         GetClientRect(self.h, &mut r);
+        if dest.is_null() || r.right <= 0 || r.bottom <= 0 {
+            EndPaint(self.h, &ps);
+            return;
+        }
+        let dc = CreateCompatibleDC(dest);
+        if dc.is_null() {
+            EndPaint(self.h, &ps);
+            return;
+        }
         let bitmap = CreateCompatibleBitmap(dest, r.right, r.bottom);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            EndPaint(self.h, &ps);
+            return;
+        }
         let prev = SelectObject(dc, bitmap);
-        let c = Canvas { dc, s: self.scale };
+        if prev.is_null() || prev as isize == -1 {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            EndPaint(self.h, &ps);
+            return;
+        }
+        // Paint the whole client so no old pixels survive resizing.
+        let brush = CreateSolidBrush(BG);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+        let c = Canvas {
+            dc,
+            layout: self.layout,
+        };
         self.buttons.clear();
-        c.panel(0, 0, 622, 772, 0, BG);
+        let (icon_x, icon_y, icon_side) = c.layout.square(39, 32, 34);
         DrawIconEx(
             dc,
-            c.px(22),
-            c.px(15),
+            icon_x,
+            icon_y,
             self.icon,
-            c.px(34),
-            c.px(34),
+            icon_side,
+            icon_side,
             0,
             z(),
             DI_NORMAL,
@@ -217,36 +464,40 @@ impl Ui {
         c.text(66, 10, 160, 40, "QuietFan", 24, INK, true, false);
         let mut status = zeroed();
         GetSystemPowerStatus(&mut status);
-        let source = if status.ACLineStatus == 1 {
-            "От сети"
+        let source = match status.ACLineStatus {
+            1 => "Сеть",
+            0 => "АКБ",
+            _ => "Питание ?",
+        };
+        let charge = if status.BatteryLifePercent <= 100 {
+            format!("{}%", status.BatteryLifePercent)
         } else {
-            "Батарея"
+            "—".into()
         };
         c.text(
-            190,
+            185,
             12,
-            230,
+            118,
             38,
-            &format!("MateBook D  •  {}  {}%", source, status.BatteryLifePercent),
-            14,
+            &format!("{} · {}", source, charge),
+            13,
             SUB,
             false,
             true,
         );
         self.btn(
             &c,
-            431,
+            310,
             15,
-            167,
+            58,
             35,
-            if self.tools {
-                "← Вентилятор и CPU"
-            } else {
-                "Система и ОЗУ  →"
-            },
-            60,
-            self.tools,
+            "CPU",
+            79,
+            !self.tools && self.feature_page == 0,
         );
+        self.btn(&c, 374, 15, 73, 35, "Система", 60, self.tools);
+        self.btn(&c, 453, 15, 73, 35, "Умный", 80, self.feature_page == 1);
+        self.btn(&c, 532, 15, 66, 35, "График", 81, self.feature_page == 2);
         c.panel(22, 61, 576, 102, 14, PAPER);
         let (rpm, temp) = self.data;
         for (x, label, value) in [
@@ -283,25 +534,20 @@ impl Ui {
             false,
             false,
         );
-        let pen = CreatePen(PS_SOLID, c.px(2), VIOLET);
+        let pen = CreatePen(PS_SOLID, c.px(2).max(1), VIOLET);
         let old = SelectObject(dc, pen);
         let max = (*self.hist.iter().max().unwrap_or(&0)).max(3500);
         for (i, &v) in self.hist.iter().enumerate() {
-            let x = c.px(575 - (self.hist.len() - 1 - i) as i32 * 215 / 40);
-            let y = c.px(144 - 40 * v / max);
+            let logical_x = 575 - (self.hist.len() - 1 - i) as i32 * 215 / 40;
+            let logical_y = 144 - 40 * v / max;
+            let x = c.x(logical_x);
+            let y = c.y(logical_y);
             if i == 0 {
                 MoveToEx(dc, x, y, z());
             }
             LineTo(dc, x, y);
             if i == self.hist.len() - 1 {
-                c.panel(
-                    (x as f32 / c.s) as i32 - 3,
-                    (y as f32 / c.s) as i32 - 3,
-                    7,
-                    7,
-                    3,
-                    VIOLET,
-                );
+                c.circle(logical_x, logical_y, 7, VIOLET);
             }
         }
         SelectObject(dc, old);
@@ -320,13 +566,37 @@ impl Ui {
         );
         c.text(216, 178, 363, 24, &self.fan_msg, 13, VIOLET, false, false);
         let knob = 46 + (self.target as i32 - 2800) * 296 / 1400;
-        c.panel(46, 219, 296, 7, 3, PALE);
-        c.panel(46, 219, (knob - 46).max(1), 7, 3, VIOLET);
-        c.panel(knob - 9, 213, 19, 19, 10, VIOLET);
-        c.panel(knob - 4, 218, 9, 9, 4, PAPER);
-        self.btn(&c, 367, 207, 110, 32, "Вручную", 40, self.guard.is_some());
-        self.btn(&c, 484, 207, 96, 32, "Авто", 41, self.guard.is_none());
-        if self.tools {
+        c.horizontal_bar(46, 296, 222, 7, PALE);
+        c.horizontal_bar(46, (knob - 46).max(1), 222, 7, VIOLET);
+        c.circle(knob, 222, 19, VIOLET);
+        c.circle(knob, 222, 9, PAPER);
+        self.btn(
+            &c,
+            367,
+            207,
+            110,
+            32,
+            if self.fan_stopping {
+                "Остановка"
+            } else {
+                "Вручную"
+            },
+            40,
+            self.guard.is_some(),
+        );
+        self.btn(
+            &c,
+            484,
+            207,
+            96,
+            32,
+            "Авто",
+            41,
+            self.guard.is_none() && !self.fan_fault,
+        );
+        if self.feature_page > 0 {
+            self.features_page(&c)
+        } else if self.tools {
             self.tools_page(&c)
         } else {
             c.text(24, 258, 135, 32, "Схема Windows", 15, INK, true, false);
@@ -408,7 +678,7 @@ impl Ui {
             false,
             false,
         );
-        if !self.tools {
+        if !self.tools && self.feature_page == 0 {
             self.btn(&c, 22, 723, 139, 36, "В трей", 8, false);
             self.btn(&c, 169, 723, 203, 36, "Вернуть схему", 9, false);
             self.btn(&c, 380, 723, 218, 36, "Применить", 10, true);
@@ -435,7 +705,13 @@ impl Ui {
         } else {
             "QuietFan   •   датчики недоступны".into()
         };
-        let t = wide(&tip);
+        let profile = if self.auto_applied.is_some() {
+            format!(" • {}", self.auto_reason)
+        } else {
+            String::new()
+        };
+        let mut t = wide(&format!("{}{}", tip, profile));
+        t.truncate(n.szTip.len() - 1);
         n.szTip[..t.len()].copy_from_slice(&t);
         Shell_NotifyIconW(action, &n);
     }
@@ -472,49 +748,146 @@ impl Ui {
         Ok(())
     }
     unsafe fn stop_fan(&mut self, reason: &str) {
-        KillTimer(self.h, 2);
-        if let Some(mut ch) = self.guard.take() {
-            let _ = fan::send(&mut ch, 0);
-            drop(ch.stdin.take());
-            let mut code = None;
-            for _ in 0..50 {
-                if let Ok(Some(status)) = ch.try_wait() {
-                    code = status.code();
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let ok = matches!(code, Some(0..=8)) || fan::auto();
-            self.fan_msg = if ok {
-                format!("Авто  ·  {}", reason)
-            } else {
-                "Ошибка возврата! Перезагрузите ноутбук".into()
-            };
-            if !ok {
-                MessageBoxW(
-                    self.h,
-                    wide("Не подтверждён возврат охлаждения в Авто. Перезагрузите ноутбук.")
-                        .as_ptr(),
-                    wide("QuietFan").as_ptr(),
-                    MB_ICONERROR,
-                );
+        if let Some(ch) = self.guard.as_mut() {
+            if !self.fan_stopping {
+                let _ = fan::send(ch, 0);
+                drop(ch.stdin.take());
+                self.fan_stopping = true;
+                self.stop_started = Some(std::time::Instant::now());
+                self.fan_msg = format!("Возврат в Авто · {}", reason);
             }
         }
     }
+    unsafe fn poll_guard(&mut self) {
+        let status = match self.guard.as_mut() {
+            Some(ch) => ch.try_wait(),
+            None => {
+                KillTimer(self.h, 2);
+                return;
+            }
+        };
+        match status {
+            Ok(Some(status)) => {
+                self.guard.take();
+                KillTimer(self.h, 2);
+                self.fan_stopping = false;
+                self.stop_started = None;
+                let code = status.code();
+                let reason = fan::stop_reason(code);
+                use fan::ExitOutcome::*;
+                self.fan_msg = match fan::exit_outcome(code) {
+                    NativeAck => {
+                        self.fan_fault = false;
+                        format!("Авто: команда принята · {}", reason)
+                    }
+                    NoManualWrite => {
+                        format!("Без ручной записи · {}", reason)
+                    }
+                    OwnershipUnavailable => {
+                        self.fan_fault = true;
+                        format!("Нет доступа · {}", reason)
+                    }
+                    _ => {
+                        self.fan_fault = true;
+                        format!("Авто не подтверждено · {}", reason)
+                    }
+                };
+                if self.fan_fault {
+                    self.notify("Проверьте охлаждение", "Возврат в Авто не подтверждён. Прекратите нагрузку и при необходимости перезагрузите ноутбук.");
+                }
+                if self.exit_wait {
+                    self.exit_wait = false;
+                    if let Err(e) = self.action(12) {
+                        self.note = e;
+                    }
+                }
+            }
+            Ok(None) => {
+                if self.fan_stopping {
+                    if self
+                        .stop_started
+                        .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+                    {
+                        self.stop_started = None;
+                        self.fan_fault = true;
+                        self.fan_msg = "Контроллер не завершился. Авто не подтверждено".into();
+                        self.notify("QuietFan: контроллер не отвечает", "Не убивайте контроллер принудительно. Прекратите нагрузку и перезагрузите ноутбук.");
+                    }
+                } else if IsWindowVisible(self.h) == 0 || !self.fresh_sample() {
+                    self.stop_fan("нет свежих данных или окно скрыто");
+                } else if !self.drag {
+                    if let Some(ch) = self.guard.as_mut() {
+                        if !fan::send(ch, self.target) {
+                            self.stop_fan("потеря связи");
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.fan_fault = true;
+                self.stop_fan("ошибка контроля процесса");
+                if self
+                    .stop_started
+                    .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+                {
+                    self.stop_started = None;
+                    self.notify(
+                        "QuietFan: нет статуса контроллера",
+                        "Не подтверждён возврат. Прекратите нагрузку и перезагрузите ноутбук.",
+                    );
+                }
+            }
+        }
+        InvalidateRect(self.h, null(), 0);
+    }
     unsafe fn action(&mut self, i: usize) -> Result<(), String> {
-        if matches!(i, 9 | 10 | 12 | 50..=52) && self.guard.is_some() {
-            self.stop_fan("при смене схемы или выходе")
+        if matches!(i, 1..=5 | 9 | 10 | 12 | 20..=35 | 50..=52 | 61) {
+            self.suspend_automation()?;
+        }
+        if matches!(i, 8 | 9 | 10 | 12 | 50..=52) && self.guard.is_some() {
+            self.stop_fan("при смене схемы, скрытии или выходе");
+            if i == 12 {
+                self.exit_wait = true;
+                self.note = "Выход после ответа контроллера".into();
+                return Ok(());
+            }
+            if i != 8 {
+                return Err("Дождитесь возврата вентилятора в Авто и повторите действие".into());
+            }
+        }
+        if i == 12 && self.recovery.is_some() {
+            self.exit_wait = true;
+            self.note = "Выход после ответа Huawei".into();
+            return Ok(());
         }
         if self.pending.is_some() && matches!(i, 1 | 9 | 10 | 12 | 50..=52) {
             return Err("Дождитесь сохранения схемы".into());
         }
         match i {
-            60..=68 => self.tool(i)?,
+            79..=89 => self.feature_action(i)?,
+            60 => {
+                if self.feature_page != 0 {
+                    self.feature_page = 0;
+                    self.tools = false;
+                }
+                self.tool(i)?
+            }
+            61..=68 => self.tool(i)?,
             40 => {
                 if self.guard.is_none() {
-                    if self.data.1 < 15 || self.data.1 >= 85 || self.data.0 < 0 {
-                        return Err("Проверьте температуру и доступность датчиков".into());
+                    if !self.fresh_sample()
+                        || self.data.1 < 15
+                        || self.data.1 >= 80
+                        || self.data.0 < 0
+                        || self.fan_fault
+                        || self.recovery.is_some()
+                        || !sensor::compatible()
+                        || self.preview()
+                    {
+                        return Err("Ручной режим недоступен: проверьте модель, температуру, свежесть датчиков и статус защиты".into());
                     }
+                    if MessageBoxW(self.h, wide("Ручное охлаждение экспериментальное. Не оставляйте ноутбук без присмотра; выход, скрытие окна или сбой связи запрашивают штатный режим. Другие программы управления вентиляторами должны быть закрыты. Продолжить?").as_ptr(), wide("QuietFan").as_ptr(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) != IDYES { return Ok(()); }
+                    self.suspend_automation()?;
                     if SetTimer(self.h, 2, 1000, None) == 0 {
                         return Err("Ошибка таймера".into());
                     }
@@ -525,16 +898,28 @@ impl Ui {
                             return Err(e);
                         }
                     }
-                    self.fan_msg = "Вручную  ·  до 30 мин  ·  защита 80–85 °C".into();
+                    self.fan_msg = "Ручной режим запрошен · до 30 мин".into();
                 }
             }
             41 => {
                 if self.guard.is_some() {
                     self.stop_fan("управляет Huawei")
-                } else if fan::auto() {
-                    self.fan_msg = "Авто  ·  управляет Huawei".into()
-                } else {
-                    self.fan_msg = "Нет подтверждения от Huawei".into()
+                } else if self.preview() || !sensor::compatible() {
+                    self.fan_msg = "Мониторинг · ручной режим недоступен".into();
+                } else if self.recovery.is_none() {
+                    if SetTimer(self.h, 5, 400, None) == 0 {
+                        return Err("Не удалось запустить контроль команды Авто".into());
+                    }
+                    self.recovery_started = Some(std::time::Instant::now());
+                    self.recovery = Some(std::thread::spawn(|| unsafe {
+                        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                            return false;
+                        }
+                        let ok = fan::auto();
+                        CoUninitialize();
+                        ok
+                    }));
+                    self.fan_msg = "Авто · ожидается ответ Huawei".into();
                 }
             }
             50..=52 => {
@@ -658,7 +1043,7 @@ impl Ui {
             6 | 7 => self.tab = i - 6,
             8 => {
                 ShowWindow(self.h, SW_HIDE);
-                self.hist.clear();
+                self.process_monitor.pause();
                 self.tick = 0;
             }
             9 => {
@@ -715,6 +1100,12 @@ impl Ui {
     unsafe fn refresh(&mut self) {
         if let Ok(id) = active() {
             if id != self.plan.own.unwrap_or(self.plan.base) {
+                self.auto_enabled = false;
+                self.guard_opt_in = false;
+                self.auto_before = None;
+                self.auto_applied = None;
+                self.profiles.reset();
+                self.auto_reason = "Схема изменена вне QuietFan".into();
                 let _ = self.plan.reset();
                 let _ = self.reload();
             }
@@ -722,6 +1113,7 @@ impl Ui {
         if BUSY.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.sample_started = Some(std::time::Instant::now());
         let h = self.h as usize;
         std::thread::spawn(move || unsafe {
             let mut value = (-1, -1);
@@ -742,6 +1134,19 @@ impl Ui {
     }
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    // Windows sends this even while creating the HWND, before Ui exists.
+    if msg == WM_GETMINMAXINFO && l != 0 {
+        let result = DefWindowProcW(h, msg, w, l);
+        let info = &mut *(l as *mut MINMAXINFO);
+        let dpi = GetDpiForWindow(h);
+        let scale = f64::from(if dpi == 0 { GetDpiForSystem() } else { dpi }) / 96.0;
+        let (width, height) = window_size(h, scale * 0.8);
+        info.ptMinTrackSize = POINT {
+            x: width,
+            y: height,
+        };
+        return result;
+    }
     let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Ui;
     if ptr.is_null() {
         return DefWindowProcW(h, msg, w, l);
@@ -773,13 +1178,21 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     let mut action = 0;
     match msg {
         WM_PAINT => a.paint(),
-        WM_POWERBROADCAST if w == 4 || w == 18 => {
+        WM_POWERBROADCAST if matches!(w, 4 | 7 | 18) => {
             a.stop_fan("после сна");
+            a.smart.reset();
+            a.advice = None;
+            a.sample_at = None;
+            a.profiles.reset();
+            a.power_guard.reset();
+            a.process_monitor.pause();
+            if let Err(e) = a.suspend_automation() {
+                a.note = format!("Не удалось вернуть профиль: {}", e);
+            }
         }
         WM_CAPTURECHANGED => a.drag = false,
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if msg != WM_LBUTTONUP || a.drag => {
-            let x = l as i16 as f32 / a.scale;
-            let y = (l >> 16) as i16 as f32 / a.scale;
+            let (x, y) = a.layout.logical(l as i16 as i32, (l >> 16) as i16 as i32);
             if msg == WM_LBUTTONDOWN && (34.0..=354.0).contains(&x) && (205.0..=244.0).contains(&y)
             {
                 a.drag = true;
@@ -792,7 +1205,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     a.drag = false;
                     ReleaseCapture();
                     if let Some(ch) = a.guard.as_mut() {
-                        let _ = fan::send(ch, a.target);
+                        if !a.fan_stopping {
+                            let _ = fan::send(ch, a.target);
+                        }
                     } else {
                         a.fan_msg = "Авто  ·  для запуска нажмите «Вручную»".into()
                     }
@@ -800,26 +1215,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 InvalidateRect(h, null(), 0);
             }
         }
-        WM_TIMER if w == 2 => {
-            if let Some(ch) = a.guard.as_mut() {
-                let status = ch.try_wait();
-                if matches!(status, Ok(None)) {
-                    if !a.drag {
-                        let _ = fan::send(ch, a.target);
-                    }
-                } else {
-                    let code = status.ok().flatten().and_then(|s| s.code());
-                    a.stop_fan(match code {
-                        Some(4) => "прошло 30 минут",
-                        Some(6) => "температурная защита",
-                        Some(7) => "отклонение оборотов",
-                        Some(5) => "датчик недоступен",
-                        _ => "защита или отказ контроллера",
-                    });
-                    InvalidateRect(h, null(), 0);
-                }
-            }
-        }
+        WM_TIMER if w == 2 => a.poll_guard(),
         WM_TIMER if w == 3 => {
             if a.pending.as_ref().is_some_and(|job| job.is_finished()) {
                 KillTimer(h, 3);
@@ -833,6 +1229,40 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     SetWindowTextW(a.edit, wide("").as_ptr());
                 }
                 a.note = result.unwrap_or_else(|e| e);
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_TIMER if w == 5 => {
+            if a.recovery.as_ref().is_some_and(|job| job.is_finished()) {
+                KillTimer(h, 5);
+                let ok = a.recovery.take().unwrap().join().unwrap_or(false);
+                a.recovery_started = None;
+                a.fan_fault = !ok;
+                a.fan_msg = if ok {
+                    "Авто · команда принята Huawei"
+                } else {
+                    "Авто не подтверждено"
+                }
+                .into();
+                if !ok {
+                    a.notify("QuietFan", "Команда Авто не подтверждена. Прекратите нагрузку и перезагрузите ноутбук.");
+                }
+                if a.exit_wait {
+                    a.exit_wait = false;
+                    action = 12;
+                }
+                InvalidateRect(h, null(), 0);
+            } else if a
+                .recovery_started
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(8))
+            {
+                a.recovery_started = None;
+                a.fan_fault = true;
+                a.fan_msg = "Huawei не отвечает · Авто не подтверждено".into();
+                a.notify(
+                    "QuietFan",
+                    "Нет ответа от Huawei. Прекратите нагрузку и перезагрузите ноутбук.",
+                );
                 InvalidateRect(h, null(), 0);
             }
         }
@@ -855,6 +1285,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             }
             a.prev = cur;
             a.tick = a.tick.wrapping_add(1);
+            a.feature_tick();
             if a.guard.is_some() || IsWindowVisible(h) != 0 || a.tick % 5 == 0 {
                 a.refresh()
             }
@@ -874,6 +1305,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_CLOSE => action = 8,
         WM_KEYDOWN if w == 27 => action = 8,
         WM_SIZE if w == SIZE_MINIMIZED as usize => action = 8,
+        WM_SIZE => a.relayout(),
         WM_ENDSESSION if w != 0 => action = 12,
         n if n == TASKBAR => a.tray(NIM_ADD),
         n if n == WM_APP + 1 => {
@@ -895,6 +1327,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         n if n == WM_APP + 2 => {
             a.data = (w as i32, l as i32);
             a.peak = a.peak.max(a.data.1);
+            a.sample_at = a.sample_started.take();
+            if a.sample_at
+                .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(8))
+            {
+                a.data = (-1, -1);
+            }
+            a.history.push(a.data.0, a.data.1);
+            a.update_advice();
             if std::env::args().any(|a| a == "--check") && a.tick < 2 {
                 let _ = std::fs::write("data.txt", format!("{:?}", a.data));
             }
@@ -996,26 +1436,16 @@ unsafe fn run() -> Result<(), String> {
     wc.lpszClassName = class.as_ptr();
     wc.lpfnWndProc = Some(proc);
     RegisterClassW(&wc);
-    let style = WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let scale = (GetDpiForSystem() as f32 / 96.)
-        .min((GetSystemMetrics(SM_CYSCREEN) - 100) as f32 / 772.)
-        .min((GetSystemMetrics(SM_CXSCREEN) - 40) as f32 / 620.);
-    let mut r = RECT {
-        left: 0,
-        top: 0,
-        right: (620. * scale) as i32,
-        bottom: (772. * scale) as i32,
-    };
-    AdjustWindowRect(&mut r, style, 0);
+    let (width, height) = window_size(z(), f64::from(GetDpiForSystem().max(96)) / 96.0);
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
         wide("QuietFan  •  Huawei").as_ptr(),
-        style,
+        WINDOW_STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        r.right - r.left,
-        r.bottom - r.top,
+        width,
+        height,
         z(),
         z(),
         instance,
@@ -1024,16 +1454,15 @@ unsafe fn run() -> Result<(), String> {
     if h.is_null() {
         return Err("Не удалось открыть окно".into());
     }
-    let px = |v: f32| (v * scale).round() as i32;
     let edit = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         wide("EDIT").as_ptr(),
         wide("").as_ptr(),
         WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        px(38.),
-        px(435.),
-        px(345.),
-        px(34.),
+        0,
+        0,
+        1,
+        1,
         h,
         z(),
         instance,
@@ -1044,25 +1473,10 @@ unsafe fn run() -> Result<(), String> {
     }
     SendMessageW(edit, 0xC5, 40, 0);
     SendMessageW(edit, 0x1501, 1, wide("Название схемы").as_ptr() as isize);
-    let font = CreateFontW(
-        -px(16.),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
-    SendMessageW(edit, WM_SETFONT, font as usize, 1);
     let mut ui = Box::new(Ui {
         edit,
+        edit_font: z(),
+        edit_font_px: 0,
         tools: false,
         awake: false,
         load: 0,
@@ -1073,7 +1487,7 @@ unsafe fn run() -> Result<(), String> {
         pending: None,
         h,
         icon,
-        scale,
+        layout: Layout::fit(DESIGN_W, DESIGN_H).unwrap(),
         plan,
         v,
         tab: 0,
@@ -1086,9 +1500,41 @@ unsafe fn run() -> Result<(), String> {
         guard: None,
         target: 3500,
         drag: false,
-        fan_msg: "Авто  ·  управляет Huawei".into(),
+        fan_msg: "Авто · штатное управление".into(),
+        feature_page: 0,
+        smart: Default::default(),
+        smart_cfg: smart::Config {
+            max_sample_age: std::time::Duration::from_secs(5),
+            ..Default::default()
+        },
+        advice: None,
+        sample_started: None,
+        sample_at: None,
+        history: Default::default(),
+        process_monitor: Default::default(),
+        chart_minutes: 5,
+        profiles: Default::default(),
+        auto_cfg: features::default_auto_config(),
+        auto_enabled: false,
+        guard_opt_in: false,
+        power_guard: Default::default(),
+        guard_state: automation::GuardState::Unknown,
+        auto_before: None,
+        auto_applied: None,
+        auto_reason: "Выключено".into(),
+        fan_stopping: false,
+        stop_started: None,
+        exit_wait: false,
+        fan_fault: false,
+        recovery: None,
+        recovery_started: None,
     });
+    ui.relayout();
     ui.reload()?;
+    if let Some((a, s)) = settings::load(&ui.auto_cfg) {
+        ui.auto_cfg = a;
+        ui.smart_cfg = s;
+    }
     if std::env::args().any(|a| a == "--tools") {
         ui.tool(60)?;
     }
@@ -1106,7 +1552,6 @@ unsafe fn run() -> Result<(), String> {
     }
     SetWindowLongPtrW(h, GWLP_USERDATA, 0);
     DestroyWindow(h);
-    DeleteObject(font);
     Ok(())
 }
 fn main() {
@@ -1127,5 +1572,79 @@ fn main() {
                 MB_ICONWARNING,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn width_only_resize_expands_cards_buttons_and_chart_without_gutters() {
+        let base = Layout::fit(620, 772).unwrap();
+        let wide = Layout::fit(1240, 772).unwrap();
+        // CPU card and rightmost action button grow across the larger client.
+        assert_eq!(
+            (wide.x(22), wide.x(598), wide.x(DESIGN_W)),
+            (44, 1196, 1240)
+        );
+        assert_eq!(wide.x(598) - wide.x(380), 2 * (base.x(598) - base.x(380)));
+        assert_eq!(wide.x(568) - wide.x(38), 1060); // diagnostic chart
+        assert_eq!((wide.y(723), wide.y(759)), (723, 759));
+        assert_eq!((wide.px(16), wide.px(2)), (16, 2)); // font and stroke unchanged
+    }
+    #[test]
+    fn tall_and_both_axis_resize_use_full_client() {
+        let tall = Layout::fit(620, 1544).unwrap();
+        assert_eq!(
+            (tall.x(0), tall.y(0), tall.x(DESIGN_W), tall.y(DESIGN_H)),
+            (0, 0, 620, 1544)
+        );
+        assert_eq!(tall.px(16), 16);
+        let twice = Layout::fit(1240, 1544).unwrap();
+        assert_eq!(
+            (twice.px(16), twice.x(DESIGN_W), twice.y(DESIGN_H)),
+            (32, 1240, 1544)
+        );
+    }
+    #[test]
+    fn square_assets_stay_square_at_responsive_anchors() {
+        let base = Layout::fit(620, 772).unwrap();
+        assert_eq!(base.square(39, 32, 34), (22, 15, 34));
+        let wide = Layout::fit(1240, 772).unwrap();
+        assert_eq!(wide.square(39, 32, 34), (61, 15, 34));
+        assert_eq!(wide.square(342, 222, 19), (675, 213, 19));
+        let tall = Layout::fit(620, 1544).unwrap();
+        assert_eq!(tall.square(342, 222, 19), (333, 435, 19));
+    }
+    #[test]
+    fn inverse_pointer_and_native_edit_use_same_transform() {
+        let l = Layout::fit(1366, 800).unwrap();
+        for (x, y) in [(46, 219), (342, 219), (38, 435), (383, 469)] {
+            let p = l.logical(l.x(x), l.y(y));
+            assert!((p.0 - f64::from(x)).abs() <= 0.5 / l.sx + 1e-8);
+            assert!((p.1 - f64::from(y)).abs() <= 0.5 / l.sy + 1e-8);
+        }
+        assert_eq!(l.logical(0, 0), (0.0, 0.0));
+        // A width-only resize still places the slider extremes and edit correctly.
+        let wide = Layout::fit(1240, 772).unwrap();
+        assert_eq!(wide.logical(92, 222), (46.0, 222.0));
+        assert_eq!(wide.logical(684, 222), (342.0, 222.0));
+        assert_eq!(wide.x(383) - wide.x(38), 690);
+    }
+    #[test]
+    fn client_fit_never_exceeds_work_area_or_produces_zero() {
+        for (width, height, scale) in [
+            (620, 772, 1.0),
+            (1366, 680, 1.25),
+            (420, 300, 2.0),
+            (1920, 1080, 1.5),
+            (1, 1, 1.0),
+        ] {
+            let (w, h) = fit_client(width, height, scale);
+            assert!(w > 0 && h > 0 && w <= width && h <= height);
+        }
+        assert!(Layout::fit(0, 20).is_none());
+        assert!(Layout::fit(20, 0).is_none());
     }
 }
