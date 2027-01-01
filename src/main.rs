@@ -33,9 +33,98 @@ const INK: u32 = 0x34281f;
 const SUB: u32 = 0x786a62;
 const VIOLET: u32 = 0xc24156;
 const PALE: u32 = 0xfdedee;
+const DESIGN_W: i32 = 620;
+const DESIGN_H: i32 = 772;
+const WINDOW_STYLE: u32 =
+    WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
+
+/// One aspect-preserving transform for all drawing and pointer input.
+#[derive(Clone, Copy, Debug)]
+struct Layout {
+    scale: f64,
+    left: i32,
+    top: i32,
+}
+impl Layout {
+    fn fit(width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let scale =
+            (f64::from(width) / f64::from(DESIGN_W)).min(f64::from(height) / f64::from(DESIGN_H));
+        let scaled_w = (f64::from(DESIGN_W) * scale).round() as i32;
+        let scaled_h = (f64::from(DESIGN_H) * scale).round() as i32;
+        Some(Self {
+            scale,
+            left: (width - scaled_w) / 2,
+            top: (height - scaled_h) / 2,
+        })
+    }
+    fn px(self, n: i32) -> i32 {
+        (f64::from(n) * self.scale).round() as i32
+    }
+    fn x(self, n: i32) -> i32 {
+        self.left + self.px(n)
+    }
+    fn y(self, n: i32) -> i32 {
+        self.top + self.px(n)
+    }
+    fn logical(self, x: i32, y: i32) -> (f64, f64) {
+        (
+            f64::from(x - self.left) / self.scale,
+            f64::from(y - self.top) / self.scale,
+        )
+    }
+}
+/// A preferred DPI-scaled size capped by the available work area's client space.
+fn fit_client(width: i32, height: i32, desired_scale: f64) -> (i32, i32) {
+    let scale = desired_scale
+        .min(f64::from(width.max(1)) / f64::from(DESIGN_W))
+        .min(f64::from(height.max(1)) / f64::from(DESIGN_H));
+    (
+        (f64::from(DESIGN_W) * scale).floor().max(1.0) as i32,
+        (f64::from(DESIGN_H) * scale).floor().max(1.0) as i32,
+    )
+}
+unsafe fn work_area(h: HWND) -> RECT {
+    let monitor = if h.is_null() {
+        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+    } else {
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+    };
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0 {
+        info.rcWork
+    } else {
+        RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        }
+    }
+}
+unsafe fn frame_size() -> (i32, i32) {
+    let mut frame: RECT = zeroed();
+    AdjustWindowRect(&mut frame, WINDOW_STYLE, 0);
+    (frame.right - frame.left, frame.bottom - frame.top)
+}
+unsafe fn window_size(h: HWND, desired_scale: f64) -> (i32, i32) {
+    let area = work_area(h);
+    let (frame_w, frame_h) = frame_size();
+    let (width, height) = fit_client(
+        area.right - area.left - frame_w,
+        area.bottom - area.top - frame_h,
+        desired_scale,
+    );
+    (width + frame_w, height + frame_h)
+}
 struct Ui {
     tools: bool,
     edit: HWND,
+    edit_font: HFONT,
+    edit_font_px: i32,
     awake: bool,
     load: u64,
     peak: i32,
@@ -45,7 +134,7 @@ struct Ui {
     pending: Option<std::thread::JoinHandle<Result<String, String>>>,
     h: HWND,
     icon: HICON,
-    scale: f32,
+    layout: Layout,
     plan: Plan,
     v: [V; 2],
     tab: usize,
@@ -87,18 +176,25 @@ struct Ui {
 static BUSY: AtomicBool = AtomicBool::new(false);
 struct Canvas {
     dc: HDC,
-    s: f32,
+    layout: Layout,
 }
 impl Canvas {
+    /// A physical length, not a position (used for pen, radius and font sizes).
     fn px(&self, n: i32) -> i32 {
-        (n as f32 * self.s).round() as i32
+        self.layout.px(n)
+    }
+    fn x(&self, n: i32) -> i32 {
+        self.layout.x(n)
+    }
+    fn y(&self, n: i32) -> i32 {
+        self.layout.y(n)
     }
     fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
         RECT {
-            left: self.px(x),
-            top: self.px(y),
-            right: self.px(x + w),
-            bottom: self.px(y + h),
+            left: self.x(x),
+            top: self.y(y),
+            right: self.x(x + w),
+            bottom: self.y(y + h),
         }
     }
     unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
@@ -107,10 +203,10 @@ impl Canvas {
         let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
         RoundRect(
             self.dc,
-            self.px(x),
-            self.px(y),
-            self.px(x + w),
-            self.px(y + h),
+            self.x(x),
+            self.y(y),
+            self.x(x + w),
+            self.y(y + h),
             self.px(r * 2),
             self.px(r * 2),
         );
@@ -131,7 +227,7 @@ impl Canvas {
         center: bool,
     ) {
         let font = CreateFontW(
-            -self.px(size),
+            -self.px(size).max(1),
             0,
             0,
             0,
@@ -195,7 +291,76 @@ fn pretty(i: usize, v: u32) -> String {
         _ => format!("{} %", v),
     }
 }
+impl Drop for Ui {
+    fn drop(&mut self) {
+        // If initialization fails, the child can still exist; unselect our font
+        // before deleting it. During normal shutdown the child is destroyed first.
+        unsafe {
+            if !self.edit_font.is_null() {
+                if IsWindow(self.edit) != 0 {
+                    SendMessageW(
+                        self.edit,
+                        WM_SETFONT,
+                        GetStockObject(DEFAULT_GUI_FONT) as usize,
+                        0,
+                    );
+                }
+                DeleteObject(self.edit_font);
+            }
+        }
+    }
+}
 impl Ui {
+    unsafe fn relayout(&mut self) {
+        let mut r: RECT = zeroed();
+        if GetClientRect(self.h, &mut r) == 0 {
+            return;
+        }
+        let Some(layout) = Layout::fit(r.right - r.left, r.bottom - r.top) else {
+            return;
+        };
+        self.layout = layout;
+        // The layout is updated before the next paint; discard old hit regions.
+        self.buttons.clear();
+        let x = layout.x(38);
+        let y = layout.y(435);
+        MoveWindow(
+            self.edit,
+            x,
+            y,
+            (layout.x(383) - x).max(1),
+            (layout.y(469) - y).max(1),
+            1,
+        );
+        let height = layout.px(16).max(1);
+        if self.edit_font_px != height || self.edit_font.is_null() {
+            let font = CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
+            if !font.is_null() {
+                SendMessageW(self.edit, WM_SETFONT, font as usize, 1);
+                if !self.edit_font.is_null() {
+                    DeleteObject(self.edit_font);
+                }
+                self.edit_font = font;
+                self.edit_font_px = height;
+            }
+        }
+        InvalidateRect(self.h, null(), 0);
+    }
     unsafe fn btn(
         &mut self,
         c: &Canvas,
@@ -224,18 +389,43 @@ impl Ui {
     unsafe fn paint(&mut self) {
         let mut ps = zeroed();
         let dest = BeginPaint(self.h, &mut ps);
-        let dc = CreateCompatibleDC(dest);
-        let mut r = zeroed();
+        let mut r: RECT = zeroed();
         GetClientRect(self.h, &mut r);
+        if dest.is_null() || r.right <= 0 || r.bottom <= 0 {
+            EndPaint(self.h, &ps);
+            return;
+        }
+        let dc = CreateCompatibleDC(dest);
+        if dc.is_null() {
+            EndPaint(self.h, &ps);
+            return;
+        }
         let bitmap = CreateCompatibleBitmap(dest, r.right, r.bottom);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            EndPaint(self.h, &ps);
+            return;
+        }
         let prev = SelectObject(dc, bitmap);
-        let c = Canvas { dc, s: self.scale };
+        if prev.is_null() || prev as isize == -1 {
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            EndPaint(self.h, &ps);
+            return;
+        }
+        // Paint the whole client (including the letterbox) so no old pixels survive resizing.
+        let brush = CreateSolidBrush(BG);
+        FillRect(dc, &r, brush);
+        DeleteObject(brush);
+        let c = Canvas {
+            dc,
+            layout: self.layout,
+        };
         self.buttons.clear();
-        c.panel(0, 0, 622, 772, 0, BG);
         DrawIconEx(
             dc,
-            c.px(22),
-            c.px(15),
+            c.x(22),
+            c.y(15),
             self.icon,
             c.px(34),
             c.px(34),
@@ -316,25 +506,20 @@ impl Ui {
             false,
             false,
         );
-        let pen = CreatePen(PS_SOLID, c.px(2), VIOLET);
+        let pen = CreatePen(PS_SOLID, c.px(2).max(1), VIOLET);
         let old = SelectObject(dc, pen);
         let max = (*self.hist.iter().max().unwrap_or(&0)).max(3500);
         for (i, &v) in self.hist.iter().enumerate() {
-            let x = c.px(575 - (self.hist.len() - 1 - i) as i32 * 215 / 40);
-            let y = c.px(144 - 40 * v / max);
+            let logical_x = 575 - (self.hist.len() - 1 - i) as i32 * 215 / 40;
+            let logical_y = 144 - 40 * v / max;
+            let x = c.x(logical_x);
+            let y = c.y(logical_y);
             if i == 0 {
                 MoveToEx(dc, x, y, z());
             }
             LineTo(dc, x, y);
             if i == self.hist.len() - 1 {
-                c.panel(
-                    (x as f32 / c.s) as i32 - 3,
-                    (y as f32 / c.s) as i32 - 3,
-                    7,
-                    7,
-                    3,
-                    VIOLET,
-                );
+                c.panel(logical_x - 3, logical_y - 3, 7, 7, 3, VIOLET);
             }
         }
         SelectObject(dc, old);
@@ -921,6 +1106,19 @@ impl Ui {
     }
 }
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    // Windows sends this even while creating the HWND, before Ui exists.
+    if msg == WM_GETMINMAXINFO && l != 0 {
+        let result = DefWindowProcW(h, msg, w, l);
+        let info = &mut *(l as *mut MINMAXINFO);
+        let dpi = GetDpiForWindow(h);
+        let scale = f64::from(if dpi == 0 { GetDpiForSystem() } else { dpi }) / 96.0;
+        let (width, height) = window_size(h, scale * 0.8);
+        info.ptMinTrackSize = POINT {
+            x: width,
+            y: height,
+        };
+        return result;
+    }
     let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Ui;
     if ptr.is_null() {
         return DefWindowProcW(h, msg, w, l);
@@ -966,8 +1164,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         }
         WM_CAPTURECHANGED => a.drag = false,
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if msg != WM_LBUTTONUP || a.drag => {
-            let x = l as i16 as f32 / a.scale;
-            let y = (l >> 16) as i16 as f32 / a.scale;
+            let (x, y) = a.layout.logical(l as i16 as i32, (l >> 16) as i16 as i32);
             if msg == WM_LBUTTONDOWN && (34.0..=354.0).contains(&x) && (205.0..=244.0).contains(&y)
             {
                 a.drag = true;
@@ -1080,6 +1277,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         WM_CLOSE => action = 8,
         WM_KEYDOWN if w == 27 => action = 8,
         WM_SIZE if w == SIZE_MINIMIZED as usize => action = 8,
+        WM_SIZE => a.relayout(),
         WM_ENDSESSION if w != 0 => action = 12,
         n if n == TASKBAR => a.tray(NIM_ADD),
         n if n == WM_APP + 1 => {
@@ -1210,26 +1408,16 @@ unsafe fn run() -> Result<(), String> {
     wc.lpszClassName = class.as_ptr();
     wc.lpfnWndProc = Some(proc);
     RegisterClassW(&wc);
-    let style = WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    let scale = (GetDpiForSystem() as f32 / 96.)
-        .min((GetSystemMetrics(SM_CYSCREEN) - 100) as f32 / 772.)
-        .min((GetSystemMetrics(SM_CXSCREEN) - 40) as f32 / 620.);
-    let mut r = RECT {
-        left: 0,
-        top: 0,
-        right: (620. * scale) as i32,
-        bottom: (772. * scale) as i32,
-    };
-    AdjustWindowRect(&mut r, style, 0);
+    let (width, height) = window_size(z(), f64::from(GetDpiForSystem().max(96)) / 96.0);
     let h = CreateWindowExW(
         0,
         class.as_ptr(),
         wide("QuietFan  •  Huawei").as_ptr(),
-        style,
+        WINDOW_STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        r.right - r.left,
-        r.bottom - r.top,
+        width,
+        height,
         z(),
         z(),
         instance,
@@ -1238,16 +1426,15 @@ unsafe fn run() -> Result<(), String> {
     if h.is_null() {
         return Err("Не удалось открыть окно".into());
     }
-    let px = |v: f32| (v * scale).round() as i32;
     let edit = CreateWindowExW(
         WS_EX_CLIENTEDGE,
         wide("EDIT").as_ptr(),
         wide("").as_ptr(),
         WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        px(38.),
-        px(435.),
-        px(345.),
-        px(34.),
+        0,
+        0,
+        1,
+        1,
         h,
         z(),
         instance,
@@ -1258,25 +1445,10 @@ unsafe fn run() -> Result<(), String> {
     }
     SendMessageW(edit, 0xC5, 40, 0);
     SendMessageW(edit, 0x1501, 1, wide("Название схемы").as_ptr() as isize);
-    let font = CreateFontW(
-        -px(16.),
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        wide("Segoe UI").as_ptr(),
-    );
-    SendMessageW(edit, WM_SETFONT, font as usize, 1);
     let mut ui = Box::new(Ui {
         edit,
+        edit_font: z(),
+        edit_font_px: 0,
         tools: false,
         awake: false,
         load: 0,
@@ -1287,7 +1459,7 @@ unsafe fn run() -> Result<(), String> {
         pending: None,
         h,
         icon,
-        scale,
+        layout: Layout::fit(DESIGN_W, DESIGN_H).unwrap(),
         plan,
         v,
         tab: 0,
@@ -1329,6 +1501,7 @@ unsafe fn run() -> Result<(), String> {
         recovery: None,
         recovery_started: None,
     });
+    ui.relayout();
     ui.reload()?;
     if let Some((a, s)) = settings::load(&ui.auto_cfg) {
         ui.auto_cfg = a;
@@ -1351,7 +1524,6 @@ unsafe fn run() -> Result<(), String> {
     }
     SetWindowLongPtrW(h, GWLP_USERDATA, 0);
     DestroyWindow(h);
-    DeleteObject(font);
     Ok(())
 }
 fn main() {
@@ -1372,5 +1544,54 @@ fn main() {
                 MB_ICONWARNING,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn centers_wide_and_tall_clients_without_distortion() {
+        let wide = Layout::fit(1240, 772).unwrap();
+        assert_eq!(
+            (wide.x(0), wide.y(0), wide.x(DESIGN_W), wide.y(DESIGN_H)),
+            (310, 0, 930, 772)
+        );
+        let tall = Layout::fit(620, 1544).unwrap();
+        assert_eq!(
+            (tall.x(0), tall.y(0), tall.x(DESIGN_W), tall.y(DESIGN_H)),
+            (0, 386, 620, 1158)
+        );
+        let twice = Layout::fit(1240, 1544).unwrap();
+        assert_eq!(
+            (twice.px(16), twice.x(DESIGN_W), twice.y(DESIGN_H)),
+            (32, 1240, 1544)
+        );
+    }
+    #[test]
+    fn inverse_pointer_and_native_edit_use_same_transform() {
+        let l = Layout::fit(1366, 800).unwrap();
+        for (x, y) in [(46, 219), (342, 219), (38, 435), (383, 469)] {
+            let p = l.logical(l.x(x), l.y(y));
+            assert!((p.0 - f64::from(x)).abs() <= 0.5 / l.scale + 1e-8);
+            assert!((p.1 - f64::from(y)).abs() <= 0.5 / l.scale + 1e-8);
+        }
+        assert!(l.logical(0, 0).0 < 0.0);
+    }
+    #[test]
+    fn client_fit_never_exceeds_work_area_or_produces_zero() {
+        for (width, height, scale) in [
+            (620, 772, 1.0),
+            (1366, 680, 1.25),
+            (420, 300, 2.0),
+            (1920, 1080, 1.5),
+            (1, 1, 1.0),
+        ] {
+            let (w, h) = fit_client(width, height, scale);
+            assert!(w > 0 && h > 0 && w <= width && h <= height);
+        }
+        assert!(Layout::fit(0, 20).is_none());
+        assert!(Layout::fit(20, 0).is_none());
     }
 }

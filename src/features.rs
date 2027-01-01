@@ -482,8 +482,8 @@ impl Ui {
             .history
             .series(self.chart_minutes, width as usize, kind)
         {
-            let x = c.px(38 + b.x as i32);
-            let convert = |v: i32| c.px(y + 24 + h - 2 - (h - 4) * v.clamp(0, range) / range);
+            let x = c.x(38 + b.x as i32);
+            let convert = |v: i32| c.y(y + 24 + h - 2 - (h - 4) * v.clamp(0, range) / range);
             let ymin = convert(b.min);
             let ymax = convert(b.max);
             if let Some((px, py)) = prev {
