@@ -475,14 +475,13 @@ impl Ui {
         let h = 47;
         let width = 530;
         c.panel(38, y + 24, width, h, 5, PALE);
+        let left = c.x(38);
+        let width_px = (c.x(38 + width) - left).max(1) as usize;
         let pen = CreatePen(PS_SOLID, c.px(1).max(1), color);
         let old = SelectObject(c.dc, pen);
         let mut prev = None;
-        for b in self
-            .history
-            .series(self.chart_minutes, width as usize, kind)
-        {
-            let x = c.x(38 + b.x as i32);
+        for b in self.history.series(self.chart_minutes, width_px, kind) {
+            let x = left + b.x as i32;
             let convert = |v: i32| c.y(y + 24 + h - 2 - (h - 4) * v.clamp(0, range) / range);
             let ymin = convert(b.min);
             let ymax = convert(b.max);

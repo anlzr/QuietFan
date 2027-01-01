@@ -38,42 +38,41 @@ const DESIGN_H: i32 = 772;
 const WINDOW_STYLE: u32 =
     WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
 
-/// One aspect-preserving transform for all drawing and pointer input.
+/// Responsive coordinates fill the whole client; x/y scale independently.
+/// Typography, strokes and circular/square assets use the smaller scale so
+/// dragging only the horizontal edge expands layout space, never glyphs.
 #[derive(Clone, Copy, Debug)]
 struct Layout {
-    scale: f64,
-    left: i32,
-    top: i32,
+    sx: f64,
+    sy: f64,
 }
 impl Layout {
     fn fit(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
-        let scale =
-            (f64::from(width) / f64::from(DESIGN_W)).min(f64::from(height) / f64::from(DESIGN_H));
-        let scaled_w = (f64::from(DESIGN_W) * scale).round() as i32;
-        let scaled_h = (f64::from(DESIGN_H) * scale).round() as i32;
         Some(Self {
-            scale,
-            left: (width - scaled_w) / 2,
-            top: (height - scaled_h) / 2,
+            sx: f64::from(width) / f64::from(DESIGN_W),
+            sy: f64::from(height) / f64::from(DESIGN_H),
         })
     }
+    /// A uniform physical length used for text, icons, radius and strokes.
     fn px(self, n: i32) -> i32 {
-        (f64::from(n) * self.scale).round() as i32
+        (f64::from(n) * self.sx.min(self.sy)).round() as i32
     }
     fn x(self, n: i32) -> i32 {
-        self.left + self.px(n)
+        (f64::from(n) * self.sx).round() as i32
     }
     fn y(self, n: i32) -> i32 {
-        self.top + self.px(n)
+        (f64::from(n) * self.sy).round() as i32
     }
     fn logical(self, x: i32, y: i32) -> (f64, f64) {
-        (
-            f64::from(x - self.left) / self.scale,
-            f64::from(y - self.top) / self.scale,
-        )
+        (f64::from(x) / self.sx, f64::from(y) / self.sy)
+    }
+    /// Physical bounds for an undistorted square centered on a layout point.
+    fn square(self, cx: i32, cy: i32, side: i32) -> (i32, i32, i32) {
+        let side = self.px(side).max(1);
+        (self.x(cx) - side / 2, self.y(cy) - side / 2, side)
     }
 }
 /// A preferred DPI-scaled size capped by the available work area's client space.
@@ -197,19 +196,47 @@ impl Canvas {
             bottom: self.y(y + h),
         }
     }
-    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+    unsafe fn rounded_physical(&self, rect: RECT, radius: i32, col: u32) {
         let b = CreateSolidBrush(col);
         let old = SelectObject(self.dc, b);
         let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
         RoundRect(
             self.dc,
-            self.x(x),
-            self.y(y),
-            self.x(x + w),
-            self.y(y + h),
-            self.px(r * 2),
-            self.px(r * 2),
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
         );
+        SelectObject(self.dc, pen);
+        SelectObject(self.dc, old);
+        DeleteObject(b);
+    }
+    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+        self.rounded_physical(self.rect(x, y, w, h), self.px(r * 2), col);
+    }
+    /// Keep the slider track centered and its thickness uniform as the layout stretches.
+    unsafe fn horizontal_bar(&self, x: i32, w: i32, cy: i32, thickness: i32, col: u32) {
+        let h = self.px(thickness).max(1);
+        let y = self.y(cy) - h / 2;
+        self.rounded_physical(
+            RECT {
+                left: self.x(x),
+                top: y,
+                right: self.x(x + w),
+                bottom: y + h,
+            },
+            h,
+            col,
+        );
+    }
+    unsafe fn circle(&self, cx: i32, cy: i32, side: i32, col: u32) {
+        let (x, y, side) = self.layout.square(cx, cy, side);
+        let b = CreateSolidBrush(col);
+        let old = SelectObject(self.dc, b);
+        let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+        Ellipse(self.dc, x, y, x + side, y + side);
         SelectObject(self.dc, pen);
         SelectObject(self.dc, old);
         DeleteObject(b);
@@ -413,7 +440,7 @@ impl Ui {
             EndPaint(self.h, &ps);
             return;
         }
-        // Paint the whole client (including the letterbox) so no old pixels survive resizing.
+        // Paint the whole client so no old pixels survive resizing.
         let brush = CreateSolidBrush(BG);
         FillRect(dc, &r, brush);
         DeleteObject(brush);
@@ -422,13 +449,14 @@ impl Ui {
             layout: self.layout,
         };
         self.buttons.clear();
+        let (icon_x, icon_y, icon_side) = c.layout.square(39, 32, 34);
         DrawIconEx(
             dc,
-            c.x(22),
-            c.y(15),
+            icon_x,
+            icon_y,
             self.icon,
-            c.px(34),
-            c.px(34),
+            icon_side,
+            icon_side,
             0,
             z(),
             DI_NORMAL,
@@ -519,7 +547,7 @@ impl Ui {
             }
             LineTo(dc, x, y);
             if i == self.hist.len() - 1 {
-                c.panel(logical_x - 3, logical_y - 3, 7, 7, 3, VIOLET);
+                c.circle(logical_x, logical_y, 7, VIOLET);
             }
         }
         SelectObject(dc, old);
@@ -538,10 +566,10 @@ impl Ui {
         );
         c.text(216, 178, 363, 24, &self.fan_msg, 13, VIOLET, false, false);
         let knob = 46 + (self.target as i32 - 2800) * 296 / 1400;
-        c.panel(46, 219, 296, 7, 3, PALE);
-        c.panel(46, 219, (knob - 46).max(1), 7, 3, VIOLET);
-        c.panel(knob - 9, 213, 19, 19, 10, VIOLET);
-        c.panel(knob - 4, 218, 9, 9, 4, PAPER);
+        c.horizontal_bar(46, 296, 222, 7, PALE);
+        c.horizontal_bar(46, (knob - 46).max(1), 222, 7, VIOLET);
+        c.circle(knob, 222, 19, VIOLET);
+        c.circle(knob, 222, 9, PAPER);
         self.btn(
             &c,
             367,
@@ -1552,17 +1580,27 @@ mod layout_tests {
     use super::*;
 
     #[test]
-    fn centers_wide_and_tall_clients_without_distortion() {
+    fn width_only_resize_expands_cards_buttons_and_chart_without_gutters() {
+        let base = Layout::fit(620, 772).unwrap();
         let wide = Layout::fit(1240, 772).unwrap();
+        // CPU card and rightmost action button grow across the larger client.
         assert_eq!(
-            (wide.x(0), wide.y(0), wide.x(DESIGN_W), wide.y(DESIGN_H)),
-            (310, 0, 930, 772)
+            (wide.x(22), wide.x(598), wide.x(DESIGN_W)),
+            (44, 1196, 1240)
         );
+        assert_eq!(wide.x(598) - wide.x(380), 2 * (base.x(598) - base.x(380)));
+        assert_eq!(wide.x(568) - wide.x(38), 1060); // diagnostic chart
+        assert_eq!((wide.y(723), wide.y(759)), (723, 759));
+        assert_eq!((wide.px(16), wide.px(2)), (16, 2)); // font and stroke unchanged
+    }
+    #[test]
+    fn tall_and_both_axis_resize_use_full_client() {
         let tall = Layout::fit(620, 1544).unwrap();
         assert_eq!(
             (tall.x(0), tall.y(0), tall.x(DESIGN_W), tall.y(DESIGN_H)),
-            (0, 386, 620, 1158)
+            (0, 0, 620, 1544)
         );
+        assert_eq!(tall.px(16), 16);
         let twice = Layout::fit(1240, 1544).unwrap();
         assert_eq!(
             (twice.px(16), twice.x(DESIGN_W), twice.y(DESIGN_H)),
@@ -1570,14 +1608,29 @@ mod layout_tests {
         );
     }
     #[test]
+    fn square_assets_stay_square_at_responsive_anchors() {
+        let base = Layout::fit(620, 772).unwrap();
+        assert_eq!(base.square(39, 32, 34), (22, 15, 34));
+        let wide = Layout::fit(1240, 772).unwrap();
+        assert_eq!(wide.square(39, 32, 34), (61, 15, 34));
+        assert_eq!(wide.square(342, 222, 19), (675, 213, 19));
+        let tall = Layout::fit(620, 1544).unwrap();
+        assert_eq!(tall.square(342, 222, 19), (333, 435, 19));
+    }
+    #[test]
     fn inverse_pointer_and_native_edit_use_same_transform() {
         let l = Layout::fit(1366, 800).unwrap();
         for (x, y) in [(46, 219), (342, 219), (38, 435), (383, 469)] {
             let p = l.logical(l.x(x), l.y(y));
-            assert!((p.0 - f64::from(x)).abs() <= 0.5 / l.scale + 1e-8);
-            assert!((p.1 - f64::from(y)).abs() <= 0.5 / l.scale + 1e-8);
+            assert!((p.0 - f64::from(x)).abs() <= 0.5 / l.sx + 1e-8);
+            assert!((p.1 - f64::from(y)).abs() <= 0.5 / l.sy + 1e-8);
         }
-        assert!(l.logical(0, 0).0 < 0.0);
+        assert_eq!(l.logical(0, 0), (0.0, 0.0));
+        // A width-only resize still places the slider extremes and edit correctly.
+        let wide = Layout::fit(1240, 772).unwrap();
+        assert_eq!(wide.logical(92, 222), (46.0, 222.0));
+        assert_eq!(wide.logical(684, 222), (342.0, 222.0));
+        assert_eq!(wide.x(383) - wide.x(38), 690);
     }
     #[test]
     fn client_fit_never_exceeds_work_area_or_produces_zero() {
