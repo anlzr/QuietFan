@@ -1,0 +1,1131 @@
+#![windows_subsystem = "windows"]
+mod fan;
+mod system;
+include!("tools.rs");
+mod power;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+mod sensor;
+use power::*;
+use std::{
+    collections::VecDeque,
+    mem::zeroed,
+    ptr::{null, null_mut as z},
+    sync::atomic::{AtomicBool, Ordering},
+};
+use windows::Win32::System::Com::*;
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    System::{LibraryLoader::GetModuleHandleW, Power::*, Threading::CreateMutexW},
+    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
+};
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+const BG: u32 = 0xfaf8f7;
+const PAPER: u32 = 0xffffff;
+const INK: u32 = 0x34281f;
+const SUB: u32 = 0x786a62;
+const VIOLET: u32 = 0xc24156;
+const PALE: u32 = 0xfdedee;
+struct Ui {
+    tools: bool,
+    edit: HWND,
+    awake: bool,
+    load: u64,
+    peak: i32,
+    prev: (u64, u64),
+    measure: Option<u64>,
+    report: String,
+    pending: Option<std::thread::JoinHandle<Result<String, String>>>,
+    h: HWND,
+    icon: HICON,
+    scale: f32,
+    plan: Plan,
+    v: [V; 2],
+    tab: usize,
+    note: String,
+    data: (i32, i32),
+    hist: VecDeque<i32>,
+    dirty: bool,
+    buttons: Vec<(RECT, usize)>,
+    tick: u32,
+    guard: Option<std::process::Child>,
+    target: u16,
+    drag: bool,
+    fan_msg: String,
+}
+static BUSY: AtomicBool = AtomicBool::new(false);
+struct Canvas {
+    dc: HDC,
+    s: f32,
+}
+impl Canvas {
+    fn px(&self, n: i32) -> i32 {
+        (n as f32 * self.s).round() as i32
+    }
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.px(x),
+            top: self.px(y),
+            right: self.px(x + w),
+            bottom: self.px(y + h),
+        }
+    }
+    unsafe fn panel(&self, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) {
+        let b = CreateSolidBrush(col);
+        let old = SelectObject(self.dc, b);
+        let pen = SelectObject(self.dc, GetStockObject(NULL_PEN));
+        RoundRect(
+            self.dc,
+            self.px(x),
+            self.px(y),
+            self.px(x + w),
+            self.px(y + h),
+            self.px(r * 2),
+            self.px(r * 2),
+        );
+        SelectObject(self.dc, pen);
+        SelectObject(self.dc, old);
+        DeleteObject(b);
+    }
+    unsafe fn text(
+        &self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        t: &str,
+        size: i32,
+        color: u32,
+        bold: bool,
+        center: bool,
+    ) {
+        let font = CreateFontW(
+            -self.px(size),
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide("Segoe UI").as_ptr(),
+        );
+        let old = SelectObject(self.dc, font);
+        SetBkMode(self.dc, TRANSPARENT as i32);
+        SetTextColor(self.dc, color);
+        DrawTextW(
+            self.dc,
+            wide(t).as_ptr(),
+            -1,
+            &mut self.rect(x, y, w, h),
+            DT_SINGLELINE
+                | DT_VCENTER
+                | DT_NOPREFIX
+                | DT_END_ELLIPSIS
+                | if center { DT_CENTER } else { 0 },
+        );
+        SelectObject(self.dc, old);
+        DeleteObject(font);
+    }
+}
+fn pretty(i: usize, v: u32) -> String {
+    match i {
+        2 => {
+            if v == 0 {
+                "Авто".into()
+            } else {
+                format!("{} МГц", v)
+            }
+        }
+        3 => [
+            "Выключен",
+            "Включён",
+            "Агрессивный",
+            "Эффективный",
+            "Эфф. агрессивный",
+            "Агресс. при лимите",
+            "Эфф. при лимите",
+        ]
+        .get(v as usize)
+        .unwrap_or(&"Авто")
+        .to_string(),
+        7 => {
+            if v == 1 {
+                "Активное".into()
+            } else {
+                "Пассивное".into()
+            }
+        }
+        _ => format!("{} %", v),
+    }
+}
+impl Ui {
+    unsafe fn btn(
+        &mut self,
+        c: &Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        t: &str,
+        id: usize,
+        on: bool,
+    ) {
+        self.buttons.push((c.rect(x, y, w, h), id));
+        c.panel(x, y, w, h, 8, if on { VIOLET } else { PALE });
+        c.text(
+            x + 2,
+            y,
+            w - 4,
+            h,
+            t,
+            14,
+            if on { PAPER } else { VIOLET },
+            true,
+            true,
+        )
+    }
+    unsafe fn paint(&mut self) {
+        let mut ps = zeroed();
+        let dest = BeginPaint(self.h, &mut ps);
+        let dc = CreateCompatibleDC(dest);
+        let mut r = zeroed();
+        GetClientRect(self.h, &mut r);
+        let bitmap = CreateCompatibleBitmap(dest, r.right, r.bottom);
+        let prev = SelectObject(dc, bitmap);
+        let c = Canvas { dc, s: self.scale };
+        self.buttons.clear();
+        c.panel(0, 0, 622, 772, 0, BG);
+        DrawIconEx(
+            dc,
+            c.px(22),
+            c.px(15),
+            self.icon,
+            c.px(34),
+            c.px(34),
+            0,
+            z(),
+            DI_NORMAL,
+        );
+        c.text(66, 10, 160, 40, "QuietFan", 24, INK, true, false);
+        let mut status = zeroed();
+        GetSystemPowerStatus(&mut status);
+        let source = if status.ACLineStatus == 1 {
+            "От сети"
+        } else {
+            "Батарея"
+        };
+        c.text(
+            190,
+            12,
+            230,
+            38,
+            &format!("MateBook D  •  {}  {}%", source, status.BatteryLifePercent),
+            14,
+            SUB,
+            false,
+            true,
+        );
+        self.btn(
+            &c,
+            431,
+            15,
+            167,
+            35,
+            if self.tools {
+                "← Вентилятор и CPU"
+            } else {
+                "Система и ОЗУ  →"
+            },
+            60,
+            self.tools,
+        );
+        c.panel(22, 61, 576, 102, 14, PAPER);
+        let (rpm, temp) = self.data;
+        for (x, label, value) in [
+            (
+                40,
+                "Вентилятор",
+                &if rpm < 0 {
+                    "—".into()
+                } else {
+                    format!("{} об/мин", rpm)
+                },
+            ),
+            (
+                219,
+                "Процессор",
+                &if temp < 0 {
+                    "—".into()
+                } else {
+                    format!("{} °C", temp)
+                },
+            ),
+        ] {
+            c.text(x, 76, 165, 23, label, 14, SUB, false, false);
+            c.text(x, 98, 175, 46, value, 27, INK, true, false)
+        }
+        c.text(
+            360,
+            75,
+            222,
+            22,
+            "Обороты  ·  2 минуты",
+            13,
+            SUB,
+            false,
+            false,
+        );
+        let pen = CreatePen(PS_SOLID, c.px(2), VIOLET);
+        let old = SelectObject(dc, pen);
+        let max = (*self.hist.iter().max().unwrap_or(&0)).max(3500);
+        for (i, &v) in self.hist.iter().enumerate() {
+            let x = c.px(575 - (self.hist.len() - 1 - i) as i32 * 215 / 40);
+            let y = c.px(144 - 40 * v / max);
+            if i == 0 {
+                MoveToEx(dc, x, y, z());
+            }
+            LineTo(dc, x, y);
+            if i == self.hist.len() - 1 {
+                c.panel(
+                    (x as f32 / c.s) as i32 - 3,
+                    (y as f32 / c.s) as i32 - 3,
+                    7,
+                    7,
+                    3,
+                    VIOLET,
+                );
+            }
+        }
+        SelectObject(dc, old);
+        DeleteObject(pen);
+        c.panel(22, 171, 576, 79, 14, PAPER);
+        c.text(
+            40,
+            178,
+            180,
+            24,
+            &format!("Цель  {} об/мин", self.target),
+            15,
+            INK,
+            true,
+            false,
+        );
+        c.text(216, 178, 363, 24, &self.fan_msg, 13, VIOLET, false, false);
+        let knob = 46 + (self.target as i32 - 2800) * 296 / 1400;
+        c.panel(46, 219, 296, 7, 3, PALE);
+        c.panel(46, 219, (knob - 46).max(1), 7, 3, VIOLET);
+        c.panel(knob - 9, 213, 19, 19, 10, VIOLET);
+        c.panel(knob - 4, 218, 9, 9, 4, PAPER);
+        self.btn(&c, 367, 207, 110, 32, "Вручную", 40, self.guard.is_some());
+        self.btn(&c, 484, 207, 96, 32, "Авто", 41, self.guard.is_none());
+        if self.tools {
+            self.tools_page(&c)
+        } else {
+            c.text(24, 258, 135, 32, "Схема Windows", 15, INK, true, false);
+            self.btn(
+                &c,
+                162,
+                258,
+                435,
+                33,
+                &format!("{}   ▾", power::name(self.plan.base)),
+                1,
+                false,
+            );
+            for (i, t) in ["Тихий", "Баланс", "Игры"].iter().enumerate() {
+                self.btn(
+                    &c,
+                    22 + 146 * i as i32,
+                    303,
+                    138,
+                    35,
+                    t,
+                    2 + i,
+                    self.v[self.tab] == MODES[i],
+                );
+            }
+            self.btn(&c, 460, 303, 138, 35, "Мой профиль ▾", 5, false);
+            c.panel(22, 350, 576, 340, 14, PAPER);
+            c.text(
+                40,
+                361,
+                245,
+                34,
+                "Параметры процессора",
+                16,
+                INK,
+                true,
+                false,
+            );
+            self.btn(&c, 324, 361, 120, 33, "От сети", 6, self.tab == 0);
+            self.btn(&c, 450, 361, 130, 33, "Батарея", 7, self.tab == 1);
+            for (i, t) in [
+                "Минимальное состояние CPU",
+                "Максимальное состояние CPU",
+                "Лимит частоты",
+                "Turbo Boost",
+                "Экономия энергии  ·  EPP",
+                "Мин. доля активных ядер",
+                "Макс. доля активных ядер",
+                "Охлаждение Windows",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = 403 + 35 * i as i32;
+                c.text(40, y, 280, 30, t, 15, INK, false, false);
+                self.btn(&c, 324, y, 36, 29, "−", 20 + i * 2, false);
+                c.text(
+                    362,
+                    y,
+                    179,
+                    29,
+                    &pretty(i, self.v[self.tab][i]),
+                    14,
+                    INK,
+                    true,
+                    true,
+                );
+                self.btn(&c, 544, y, 36, 29, "+", 21 + i * 2, false);
+            }
+        }
+        c.text(
+            23,
+            692,
+            575,
+            26,
+            &self.note,
+            13,
+            if self.dirty { VIOLET } else { SUB },
+            false,
+            false,
+        );
+        if !self.tools {
+            self.btn(&c, 22, 723, 139, 36, "В трей", 8, false);
+            self.btn(&c, 169, 723, 203, 36, "Вернуть схему", 9, false);
+            self.btn(&c, 380, 723, 218, 36, "Применить", 10, true);
+        }
+        BitBlt(dest, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, prev);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(self.h, &ps);
+    }
+    unsafe fn tray(&self, action: u32) {
+        let mut n: NOTIFYICONDATAW = zeroed();
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = self.h;
+        n.uID = 1;
+        n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        n.hIcon = self.icon;
+        n.uCallbackMessage = WM_APP + 1;
+        let tip = if self.data.0 >= 0 && self.data.1 >= 0 {
+            format!(
+                "QuietFan   •   {} об/мин   •   {} °C",
+                self.data.0, self.data.1
+            )
+        } else {
+            "QuietFan   •   датчики недоступны".into()
+        };
+        let t = wide(&tip);
+        n.szTip[..t.len()].copy_from_slice(&t);
+        Shell_NotifyIconW(action, &n);
+    }
+    unsafe fn menu(&self, a: &[(usize, String)]) -> usize {
+        let m = CreatePopupMenu();
+        for (i, t) in a {
+            AppendMenuW(m, MF_STRING, *i, wide(t).as_ptr());
+        }
+        let mut p = zeroed();
+        GetCursorPos(&mut p);
+        SetForegroundWindow(self.h);
+        let id = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            self.h,
+            null(),
+        );
+        DestroyMenu(m);
+        id as usize
+    }
+    unsafe fn reload(&mut self) -> Result<(), String> {
+        self.plan = Plan::current()?;
+        self.v = values(active()?)?;
+        self.dirty = false;
+        self.note = if self.plan.own.is_some() {
+            "Действует профиль QuietFan до выхода"
+        } else {
+            "Настройки CPU действуют до выхода. Крестик сворачивает в трей."
+        }
+        .into();
+        Ok(())
+    }
+    unsafe fn stop_fan(&mut self, reason: &str) {
+        KillTimer(self.h, 2);
+        if let Some(mut ch) = self.guard.take() {
+            let _ = fan::send(&mut ch, 0);
+            drop(ch.stdin.take());
+            let mut code = None;
+            for _ in 0..50 {
+                if let Ok(Some(status)) = ch.try_wait() {
+                    code = status.code();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let ok = matches!(code, Some(0..=8)) || fan::auto();
+            self.fan_msg = if ok {
+                format!("Авто  ·  {}", reason)
+            } else {
+                "Ошибка возврата! Перезагрузите ноутбук".into()
+            };
+            if !ok {
+                MessageBoxW(
+                    self.h,
+                    wide("Не подтверждён возврат охлаждения в Авто. Перезагрузите ноутбук.")
+                        .as_ptr(),
+                    wide("QuietFan").as_ptr(),
+                    MB_ICONERROR,
+                );
+            }
+        }
+    }
+    unsafe fn action(&mut self, i: usize) -> Result<(), String> {
+        if matches!(i, 9 | 10 | 12 | 50..=52) && self.guard.is_some() {
+            self.stop_fan("при смене схемы или выходе")
+        }
+        if self.pending.is_some() && matches!(i, 1 | 9 | 10 | 12 | 50..=52) {
+            return Err("Дождитесь сохранения схемы".into());
+        }
+        match i {
+            60..=68 => self.tool(i)?,
+            40 => {
+                if self.guard.is_none() {
+                    if self.data.1 < 15 || self.data.1 >= 85 || self.data.0 < 0 {
+                        return Err("Проверьте температуру и доступность датчиков".into());
+                    }
+                    if SetTimer(self.h, 2, 1000, None) == 0 {
+                        return Err("Ошибка таймера".into());
+                    }
+                    match fan::start(self.target, false) {
+                        Ok(c) => self.guard = Some(c),
+                        Err(e) => {
+                            KillTimer(self.h, 2);
+                            return Err(e);
+                        }
+                    }
+                    self.fan_msg = "Вручную  ·  до 30 мин  ·  защита 80–85 °C".into();
+                }
+            }
+            41 => {
+                if self.guard.is_some() {
+                    self.stop_fan("управляет Huawei")
+                } else if fan::auto() {
+                    self.fan_msg = "Авто  ·  управляет Huawei".into()
+                } else {
+                    self.fan_msg = "Нет подтверждения от Huawei".into()
+                }
+            }
+            50..=52 => {
+                let mut status = zeroed();
+                GetSystemPowerStatus(&mut status);
+                self.tab = if status.ACLineStatus == 1 { 0 } else { 1 };
+                self.v = values(active()?)?;
+                self.v[self.tab] = MODES[i - 50];
+                self.dirty = true;
+                self.action(10)?;
+            }
+            1 => {
+                let schemes = list();
+                let mut entries = schemes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, s))| (100 + i, format!("Включить  ·  {}", s)))
+                    .collect::<Vec<_>>();
+                entries.push((70, "＋ Создать свою схему…".into()));
+                if schemes.iter().any(|s| s.1.starts_with("QuietFan • ")) {
+                    entries.push((71, "Удалить свою схему…".into()));
+                }
+                let r = self.menu(&entries);
+                if r == 70 {
+                    if !self.tools {
+                        self.tool(60)?;
+                    }
+                    windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.edit);
+                }
+                if r == 71 {
+                    let items = schemes
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.1.starts_with("QuietFan • "))
+                        .map(|(i, s)| (100 + i, s.1.clone()))
+                        .collect::<Vec<_>>();
+                    let which = self.menu(&items);
+                    if which >= 100 {
+                        if let Some((id, title)) = schemes.get(which - 100) {
+                            if MessageBoxW(
+                                self.h,
+                                wide(&format!("Удалить схему «{}» из Windows?", title)).as_ptr(),
+                                wide("QuietFan").as_ptr(),
+                                MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                            ) == IDYES
+                            {
+                                power::remove_custom(*id, self.plan.base, title)?;
+                                self.note = "Схема удалена".into();
+                            }
+                        }
+                    }
+                }
+
+                if r >= 100 {
+                    if let Some((id, _)) = schemes.get(r - 100) {
+                        self.stop_fan("при смене схемы");
+                        self.plan.reset()?;
+                        select(*id)?;
+                        self.reload()?;
+                        self.note = "Схема Windows включена и сохранится после выхода".into()
+                    }
+                }
+            }
+            2..=4 => {
+                self.v[self.tab] = MODES[i - 2];
+                self.dirty = true;
+                self.note = "Профиль выбран. Нажмите «Применить» для обеих вкладок.".into()
+            }
+            5 => {
+                let path = std::env::current_exe()
+                    .unwrap()
+                    .with_file_name("profile.txt");
+                match self.menu(&[
+                    (1, "Сохранить обе вкладки".into()),
+                    (2, "Загрузить мой профиль".into()),
+                    (3, "Загрузить исходные настройки".into()),
+                ]) {
+                    1 => {
+                        std::fs::write(
+                            path,
+                            self.v
+                                .iter()
+                                .flatten()
+                                .map(|n| n.to_string())
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        self.note = "Профиль сохранён для сети и батареи".into();
+                    }
+                    2 => {
+                        let txt = std::fs::read_to_string(path)
+                            .map_err(|_| "Сначала сохраните профиль")?;
+                        let v = txt
+                            .split_whitespace()
+                            .map(str::parse::<u32>)
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|_| "Неверный профиль")?;
+                        if v.len() != 16
+                            || v.iter()
+                                .enumerate()
+                                .any(|(i, &n)| n > [100, 100, 4400, 6, 100, 100, 100, 1][i % 8])
+                            || v.chunks(8)
+                                .any(|a| a[0] > a[1] || a[1] < 5 || a[5] > a[6] || a[6] < 5)
+                        {
+                            return Err("Проверьте профиль".into());
+                        }
+                        self.v[0].copy_from_slice(&v[..8]);
+                        self.v[1].copy_from_slice(&v[8..]);
+                        self.dirty = true;
+                        self.note = "Профиль загружен. Нажмите «Применить»".into();
+                    }
+                    3 => {
+                        self.v = values(self.plan.base)?;
+                        self.dirty = true;
+                        self.note = "Загружены исходные значения обеих вкладок".into()
+                    }
+                    _ => {}
+                }
+            }
+            6 | 7 => self.tab = i - 6,
+            8 => {
+                ShowWindow(self.h, SW_HIDE);
+                self.hist.clear();
+                self.tick = 0;
+            }
+            9 => {
+                self.plan.reset()?;
+                self.reload()?;
+            }
+            10 => {
+                if self.dirty {
+                    self.plan.apply(self.v, false)?;
+                    self.reload()?
+                }
+            }
+            11 => {
+                ShowWindow(self.h, SW_RESTORE);
+                SetForegroundWindow(self.h);
+                self.refresh();
+            }
+            12 => {
+                if !std::env::args().any(|a| a == "--preview") {
+                    self.plan.reset()?;
+                }
+                self.tray(NIM_DELETE);
+                PostQuitMessage(0);
+            }
+            20..=35 => {
+                let j = (i - 20) / 2;
+                let d = if i % 2 == 0 { -1 } else { 1 };
+                let v = &mut self.v[self.tab];
+                let lo = [0, v[0].max(5), 0, 0, 0, 0, v[5].max(5), 0][j];
+                let hi = [v[1], 100, 4400, 6, 100, v[6], 100, 1][j];
+                let step = [5, 5, 100, 1, 5, 5, 5, 1][j];
+                let mut n = (v[j] as i32 + d * step).clamp(lo as i32, hi.max(lo) as i32) as u32;
+                if j == 2 && n < 800 {
+                    n = if d > 0 { 800 } else { 0 }
+                }
+                v[j] = n;
+                self.dirty = true;
+                self.note = [
+                    "Минимум CPU в простое. Низкое значение экономит заряд.",
+                    "Меньше лимит — ниже нагрев и возможная производительность.",
+                    "Авто снимает ограничение по частоте. Шаг 100 МГц.",
+                    "Ускорение процессора сверх базовой частоты.",
+                    "0% — приоритет скорости, 100% — приоритет экономии.",
+                    "100% отключает парковку ядер. Это может увеличить нагрев.",
+                    "Ограничивает долю ядер, доступных без парковки.",
+                    "Активное — сначала вентилятор, пассивное — снижение частоты.",
+                ][j]
+                    .into();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    unsafe fn refresh(&mut self) {
+        if let Ok(id) = active() {
+            if id != self.plan.own.unwrap_or(self.plan.base) {
+                let _ = self.plan.reset();
+                let _ = self.reload();
+            }
+        }
+        if BUSY.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let h = self.h as usize;
+        std::thread::spawn(move || unsafe {
+            let mut value = (-1, -1);
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() {
+                match sensor::read() {
+                    Ok(v) => value = v,
+                    Err(e) => {
+                        if std::env::args().any(|a| a == "--check") {
+                            let _ = std::fs::write("sensor-error.txt", format!("{:?}", e));
+                        }
+                    }
+                }
+                CoUninitialize();
+            }
+            PostMessageW(h as HWND, WM_APP + 2, value.0 as usize, value.1 as isize);
+            BUSY.store(false, Ordering::SeqCst);
+        });
+    }
+}
+unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
+    let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Ui;
+    if ptr.is_null() {
+        return DefWindowProcW(h, msg, w, l);
+    }
+    if msg == WM_ERASEBKGND {
+        return 1;
+    }
+    if !matches!(
+        msg,
+        WM_LBUTTONDOWN
+            | WM_MOUSEMOVE
+            | WM_CAPTURECHANGED
+            | WM_POWERBROADCAST
+            | WM_PAINT
+            | WM_TIMER
+            | WM_LBUTTONUP
+            | WM_CLOSE
+            | WM_ENDSESSION
+            | WM_SIZE
+            | WM_KEYDOWN
+    ) && msg != WM_APP + 1
+        && msg != WM_APP + 2
+        && msg != TASKBAR
+    {
+        return DefWindowProcW(h, msg, w, l);
+    }
+    SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+    let a = &mut *ptr;
+    let mut action = 0;
+    match msg {
+        WM_PAINT => a.paint(),
+        WM_POWERBROADCAST if w == 4 || w == 18 => {
+            a.stop_fan("после сна");
+        }
+        WM_CAPTURECHANGED => a.drag = false,
+        WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if msg != WM_LBUTTONUP || a.drag => {
+            let x = l as i16 as f32 / a.scale;
+            let y = (l >> 16) as i16 as f32 / a.scale;
+            if msg == WM_LBUTTONDOWN && (34.0..=354.0).contains(&x) && (205.0..=244.0).contains(&y)
+            {
+                a.drag = true;
+                SetCapture(h);
+            }
+            if a.drag {
+                a.target =
+                    2800 + 100 * (((x - 46.0) / 296.0 * 14.0).round().clamp(0.0, 14.0) as u16);
+                if msg == WM_LBUTTONUP {
+                    a.drag = false;
+                    ReleaseCapture();
+                    if let Some(ch) = a.guard.as_mut() {
+                        let _ = fan::send(ch, a.target);
+                    } else {
+                        a.fan_msg = "Авто  ·  для запуска нажмите «Вручную»".into()
+                    }
+                }
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_TIMER if w == 2 => {
+            if let Some(ch) = a.guard.as_mut() {
+                let status = ch.try_wait();
+                if matches!(status, Ok(None)) {
+                    if !a.drag {
+                        let _ = fan::send(ch, a.target);
+                    }
+                } else {
+                    let code = status.ok().flatten().and_then(|s| s.code());
+                    a.stop_fan(match code {
+                        Some(4) => "прошло 30 минут",
+                        Some(6) => "температурная защита",
+                        Some(7) => "отклонение оборотов",
+                        Some(5) => "датчик недоступен",
+                        _ => "защита или отказ контроллера",
+                    });
+                    InvalidateRect(h, null(), 0);
+                }
+            }
+        }
+        WM_TIMER if w == 3 => {
+            if a.pending.as_ref().is_some_and(|job| job.is_finished()) {
+                KillTimer(h, 3);
+                let result = a
+                    .pending
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| Err("Ошибка сохранения".into()));
+                if result.is_ok() {
+                    SetWindowTextW(a.edit, wide("").as_ptr());
+                }
+                a.note = result.unwrap_or_else(|e| e);
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_TIMER if w == 4 => {
+            KillTimer(h, 4);
+            if let Some(before) = a.measure.take() {
+                a.note = format!(
+                    "Доступно ОЗУ до действия  {} МБ    →    сейчас  {} МБ",
+                    before,
+                    system::ram().0
+                );
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_TIMER => {
+            let cur = system::sample();
+            let elapsed = cur.1.saturating_sub(a.prev.1);
+            if elapsed > 0 {
+                a.load = 100 - (100 * cur.0.saturating_sub(a.prev.0) / elapsed).min(100);
+            }
+            a.prev = cur;
+            a.tick = a.tick.wrapping_add(1);
+            if a.guard.is_some() || IsWindowVisible(h) != 0 || a.tick % 5 == 0 {
+                a.refresh()
+            }
+        }
+        WM_LBUTTONUP => {
+            let p = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            action = a
+                .buttons
+                .iter()
+                .find(|(r, _)| PtInRect(r, p) != 0)
+                .map(|p| p.1)
+                .unwrap_or(0);
+        }
+        WM_CLOSE => action = 8,
+        WM_KEYDOWN if w == 27 => action = 8,
+        WM_SIZE if w == SIZE_MINIMIZED as usize => action = 8,
+        WM_ENDSESSION if w != 0 => action = 12,
+        n if n == TASKBAR => a.tray(NIM_ADD),
+        n if n == WM_APP + 1 => {
+            if l == WM_LBUTTONUP as isize {
+                action = 11
+            } else if l == WM_RBUTTONUP as isize {
+                action = a.menu(&[
+                    (11, "Открыть QuietFan".into()),
+                    (41, "Вентилятор • Авто".into()),
+                    (62, "Очистить ОЗУ…".into()),
+                    (50, "CPU • Тихий".into()),
+                    (51, "CPU • Баланс".into()),
+                    (52, "CPU • Игры".into()),
+                    (9, "Вернуть схему Windows".into()),
+                    (12, "Выйти и вернуть схему".into()),
+                ])
+            }
+        }
+        n if n == WM_APP + 2 => {
+            a.data = (w as i32, l as i32);
+            a.peak = a.peak.max(a.data.1);
+            if std::env::args().any(|a| a == "--check") && a.tick < 2 {
+                let _ = std::fs::write("data.txt", format!("{:?}", a.data));
+            }
+            if a.data.0 >= 0 && IsWindowVisible(h) != 0 {
+                a.hist.push_back(a.data.0);
+                if a.hist.len() > 41 {
+                    a.hist.pop_front();
+                }
+            }
+            a.tray(NIM_MODIFY);
+            if IsWindowVisible(h) != 0 {
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        _ => {}
+    }
+    if msg == WM_TIMER && a.tick >= 4 && std::env::args().any(|v| v == "--preview") {
+        action = 12;
+    }
+    if action > 0 {
+        if let Err(e) = a.action(action) {
+            a.note = e.clone();
+            if IsWindowVisible(h) == 0 {
+                MessageBoxW(
+                    h,
+                    wide(&e).as_ptr(),
+                    wide("QuietFan").as_ptr(),
+                    MB_ICONWARNING,
+                );
+            }
+        }
+        InvalidateRect(h, null(), 0);
+    }
+    SetWindowLongPtrW(h, GWLP_USERDATA, ptr as isize);
+    0
+}
+static mut TASKBAR: u32 = 0;
+unsafe fn run() -> Result<(), String> {
+    let preview = std::env::args().any(|a| a == "--preview");
+    let mutex = CreateMutexW(
+        null(),
+        0,
+        wide(if preview {
+            "Local\\QuietFan.Preview"
+        } else {
+            "Local\\QuietFan.MCLF"
+        })
+        .as_ptr(),
+    );
+    let class = wide(if preview {
+        "QuietFan.Preview"
+    } else {
+        "QuietFan.Native"
+    });
+    if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+        let h = FindWindowW(class.as_ptr(), null());
+        if !h.is_null() {
+            PostMessageW(h, WM_APP + 1, 0, WM_LBUTTONUP as isize);
+        }
+        return Ok(());
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
+    let mut plan = Plan::current()?;
+    if preview {
+        plan.own = None;
+        plan.base = active()?;
+    } else {
+        plan.reset()?;
+    }
+    let v = values(active()?)?;
+    if std::env::args().any(|v| v == "--check") {
+        let before = active()?;
+        let mut guard = fan::start(3500, true)?;
+        let _ = std::fs::write("guard.txt", format!("{:?}", guard.wait()));
+        let mut result = format!("{:?} {:?}\n", list(), v);
+        if std::env::args().any(|a| a == "--test-plans") {
+            for m in MODES {
+                result += &format!("{:?}\n", plan.apply([m, m], true));
+            }
+        }
+        result += &format!("unchanged={}\n", active()? == before);
+        let _ = std::fs::write("check.txt", result);
+    }
+    let instance = GetModuleHandleW(null());
+    let path = std::env::current_exe().unwrap().with_file_name("fan.ico");
+    let icon = LoadImageW(
+        z(),
+        wide(&path.to_string_lossy()).as_ptr(),
+        IMAGE_ICON,
+        64,
+        64,
+        LR_LOADFROMFILE,
+    );
+    TASKBAR = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+    let mut wc: WNDCLASSW = zeroed();
+    wc.hInstance = instance;
+    wc.hCursor = LoadCursorW(z(), IDC_ARROW);
+    wc.hIcon = icon;
+    wc.lpszClassName = class.as_ptr();
+    wc.lpfnWndProc = Some(proc);
+    RegisterClassW(&wc);
+    let style = WS_CLIPCHILDREN | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let scale = (GetDpiForSystem() as f32 / 96.)
+        .min((GetSystemMetrics(SM_CYSCREEN) - 100) as f32 / 772.)
+        .min((GetSystemMetrics(SM_CXSCREEN) - 40) as f32 / 620.);
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: (620. * scale) as i32,
+        bottom: (772. * scale) as i32,
+    };
+    AdjustWindowRect(&mut r, style, 0);
+    let h = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        wide("QuietFan  •  Huawei").as_ptr(),
+        style,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        r.right - r.left,
+        r.bottom - r.top,
+        z(),
+        z(),
+        instance,
+        null(),
+    );
+    if h.is_null() {
+        return Err("Не удалось открыть окно".into());
+    }
+    let px = |v: f32| (v * scale).round() as i32;
+    let edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        wide("EDIT").as_ptr(),
+        wide("").as_ptr(),
+        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        px(38.),
+        px(435.),
+        px(345.),
+        px(34.),
+        h,
+        z(),
+        instance,
+        null(),
+    );
+    if edit.is_null() {
+        return Err("Не удалось создать поле имени".into());
+    }
+    SendMessageW(edit, 0xC5, 40, 0);
+    SendMessageW(edit, 0x1501, 1, wide("Название схемы").as_ptr() as isize);
+    let font = CreateFontW(
+        -px(16.),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        wide("Segoe UI").as_ptr(),
+    );
+    SendMessageW(edit, WM_SETFONT, font as usize, 1);
+    let mut ui = Box::new(Ui {
+        edit,
+        tools: false,
+        awake: false,
+        load: 0,
+        peak: 0,
+        prev: system::sample(),
+        measure: None,
+        report: "Выберите приложение. Очистка без закрытия может дать временный эффект.".into(),
+        pending: None,
+        h,
+        icon,
+        scale,
+        plan,
+        v,
+        tab: 0,
+        note: String::new(),
+        data: (-1, -1),
+        hist: VecDeque::new(),
+        dirty: false,
+        buttons: vec![],
+        tick: 0,
+        guard: None,
+        target: 3500,
+        drag: false,
+        fan_msg: "Авто  ·  управляет Huawei".into(),
+    });
+    ui.reload()?;
+    if std::env::args().any(|a| a == "--tools") {
+        ui.tool(60)?;
+    }
+    ui.tray(NIM_ADD);
+    ui.refresh();
+    SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *ui) as *mut Ui as isize);
+    SetTimer(h, 1, 3000, None);
+    if !std::env::args().any(|v| v == "--tray") {
+        ShowWindow(h, SW_SHOW);
+    }
+    let mut msg = zeroed();
+    while GetMessageW(&mut msg, z(), 0, 0) > 0 {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+    DestroyWindow(h);
+    DeleteObject(font);
+    Ok(())
+}
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    if args.iter().any(|a| a == "--guard" || a == "--probe") {
+        std::process::exit(fan::guard(args.iter().any(|a| a == "--probe")))
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    unsafe {
+        if let Err(e) = run() {
+            MessageBoxW(
+                z(),
+                wide(&e).as_ptr(),
+                wide("QuietFan").as_ptr(),
+                MB_ICONWARNING,
+            );
+        }
+    }
+}

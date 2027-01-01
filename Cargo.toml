@@ -1,0 +1,15 @@
+[package]
+name="QuietFan"
+version="1.1.0"
+edition="2021"
+[dependencies]
+windows-sys={version="0.59",features=["Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_UI_HiDpi","Win32_Graphics_Gdi","Win32_System_Power","Win32_System_LibraryLoader","Win32_System_Threading","Win32_Security","Win32_System_SystemInformation","Win32_UI_Controls","Win32_System_Registry","Win32_System_ProcessStatus","Win32_System_RemoteDesktop","Win32_System_Diagnostics_ToolHelp","Win32_Storage_FileSystem","Win32_UI_Input_KeyboardAndMouse"]}
+windows={version="0.58",features=["Win32_System_Wmi","Win32_System_Com","Win32_System_Ole","Win32_System_Variant","Win32_Security"]}
+[profile.release]
+opt-level="s"
+strip=true
+panic="abort"
+lto=true
+codegen-units=1
+
+

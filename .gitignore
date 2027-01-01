@@ -1,0 +1,7 @@
+/target/
+/profile.txt
+/*.log
+/check.txt
+/guard.txt
+/sensor-error.txt
+/data.txt
